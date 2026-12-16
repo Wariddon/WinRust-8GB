@@ -43,6 +43,8 @@ const _: () = assert!(size_of::<Ent>() == 10);
 struct Index {
     ents: Vec<Ent>,
     arena: Vec<u8>,
+    // Derived in memory only. Old snapshots remain valid in both directions.
+    bigrams: Vec<u32>,
     live: usize,
     garbage: usize, // arena bytes owned by deleted/renamed entries
 }
@@ -50,6 +52,25 @@ struct Index {
 const MAGIC: &[u8; 8] = b"RSIDX001";
 const REC_MASK: u64 = (1 << 48) - 1;
 const MAX_REC: usize = 1 << 28; // ignore absurd record numbers rather than allocating for them
+
+/// One bit per distinct two-byte hash. A missing bit rules out a match.
+/// Collisions only admit extra candidates, which still get an exact check.
+/// Unicode uses the same whole-name lowercasing as the matcher.
+fn bigram_mask(text: &str) -> u32 {
+    let folded;
+    let bytes = if text.is_ascii() {
+        text.as_bytes()
+    } else {
+        folded = text.to_lowercase();
+        folded.as_bytes()
+    };
+    let mut mask = 0u32;
+    for w in bytes.windows(2) {
+        let key = u16::from_le_bytes([w[0].to_ascii_lowercase(), w[1].to_ascii_lowercase()]) as u32;
+        mask |= 1 << (key.wrapping_mul(0x9e37_79b1) >> 27);
+    }
+    mask
+}
 
 impl Index {
     fn new() -> Self {
@@ -68,9 +89,12 @@ impl Index {
         if rec >= self.ents.len() {
             // grow in fixed chunks: after shrink() a doubling Vec would double the whole index
             if rec >= self.ents.capacity() {
-                self.ents.reserve_exact(rec + 1 - self.ents.len() + (1 << 16));
+                let additional = rec + 1 - self.ents.len() + (1 << 16);
+                self.ents.reserve_exact(additional);
+                self.bigrams.reserve_exact(additional);
             }
             self.ents.resize(rec + 1, Ent::default());
+            self.bigrams.resize(rec + 1, 0);
         }
         let old = self.ents[rec].len as usize;
         if old > 0 {
@@ -83,6 +107,7 @@ impl Index {
         }
         let off = self.arena.len() as u32;
         self.arena.extend_from_slice(name.as_bytes());
+        self.bigrams[rec] = bigram_mask(name);
         self.ents[rec] = Ent { parent: (parent & REC_MASK) as u32, off, len: name.len() as u16 };
         // a dead name is kept until it is an eighth of the arena (was a third: ~4 MB held for nothing on a busy disk)
         if self.garbage > (2 << 20) && self.garbage * 8 > self.arena.len() {
@@ -95,6 +120,7 @@ impl Index {
             if e.len > 0 {
                 self.garbage += e.len as usize;
                 e.len = 0;
+                self.bigrams[(frn & REC_MASK) as usize] = 0;
                 self.live -= 1;
             }
         }
@@ -152,23 +178,25 @@ impl Index {
         }
         let arena = b[HEADER + n_ents * 12..].to_vec();
         let (mut ents, mut seen, mut used) = (Vec::with_capacity(n_ents), 0usize, 0usize);
+        let mut bigrams = vec![0; n_ents];
         for c in b[HEADER..HEADER + n_ents * 12].chunks_exact(12) {
             let e = Ent { parent: u32::from_le_bytes(c[0..4].try_into().unwrap()), off: u32::from_le_bytes(c[4..8].try_into().unwrap()), len: u16::from_le_bytes(c[8..10].try_into().unwrap()) };
             if e.len > 0 {
                 let name = arena.get(e.off as usize..e.off as usize + e.len as usize)?;
-                std::str::from_utf8(name).ok()?;
+                bigrams[ents.len()] = bigram_mask(std::str::from_utf8(name).ok()?);
                 seen += 1;
                 used += e.len as usize;
             }
             ents.push(e);
         }
-        (seen == live).then(|| (Index { ents, arena, live, garbage: arena_len.saturating_sub(used) }, jid, usn))
+        (seen == live).then(|| (Index { ents, arena, bigrams, live, garbage: arena_len.saturating_sub(used) }, jid, usn))
     }
 
     /// Drop the slack left by growth; call once after the initial scan.
     fn shrink(&mut self) {
         self.compact();
         self.ents.shrink_to_fit();
+        self.bigrams.shrink_to_fit();
         self.arena.shrink_to_fit();
     }
 }
@@ -749,6 +777,54 @@ mod tests {
         assert_eq!((jid, usn, back.len(), back.garbage), (42, 1000, idx.len(), idx.garbage));
         assert_eq!(full_path(&back, 'C', 13), "C:\\Users\\Docs\\new name");
         assert_eq!(query(&back, 'C', &["report".into()]).1, 1); // record 7 stays deleted
+    }
+
+    #[test]
+    fn masks_survive_edits_compaction_and_legacy_snapshots() {
+        let mut idx = sample();
+        idx.insert(65540, 6, "OldFile.txt"); // crosses the first allocation
+        idx.insert(65540, 6, "NotePad.EXE");
+        idx.insert(65541, 6, "notepad.exe");
+        idx.remove(65541);
+        idx.insert(16, 6, "รายงานไทย.ÜBER");
+        idx.insert(17, 6, "Kelvin.LOG");
+        idx.insert(18, 6, "İstanbul.ABC");
+        idx.compact();
+        let (loaded, _, _) = Index::read_from(&snapshot(&idx)).unwrap();
+        for index in [&idx, &loaded] {
+            for (q, hits) in [("OldFile", 0), ("NOtePad.exe", 1), ("note eXe", 1),
+                              ("ไทย üb", 1), ("kelvin", 1), ("i\u{307}stanbul", 1), ("x", 3)] {
+                let terms = split_terms(q);
+                for workers in [1, 2, 4] {
+                    assert_eq!(query_with_limit(index, 'C', &terms, workers).1, hits, "{q}");
+                }
+            }
+            for (i, e) in index.ents.iter().enumerate() {
+                if e.len == 0 {
+                    assert_eq!(index.bigrams[i], 0);
+                } else {
+                    assert_eq!(index.bigrams[i], bigram_mask(index.name(e)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_substring_passes_the_filter_but_collisions_still_require_a_match() {
+        let mut idx = Index::new();
+        for (i, name) in ["REPORT-2026.txt", "notepad.ExE", "ไทยÜ.İ", "ΣΟΣ", "Kelvin"].iter().enumerate() {
+            idx.insert(i as u64 + 1, 0, name);
+            let folded = name.to_lowercase();
+            for (start, _) in folded.char_indices() {
+                for (end, _) in folded.char_indices().filter(|&(end, _)| end > start)
+                    .chain(std::iter::once((folded.len(), ' '))) {
+                    let bits = bigram_mask(&folded[start..end]);
+                    assert_eq!(idx.bigrams[i + 1] & bits, bits);
+                }
+            }
+        }
+        idx.bigrams.fill(u32::MAX);
+        assert_eq!(query(&idx, 'C', &split_terms("unrelated")).1, 0);
     }
 
     #[test]

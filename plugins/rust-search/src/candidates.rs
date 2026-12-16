@@ -1,6 +1,6 @@
 //! The best K of a union are contained in the union of the best K of each shard.
 //! Keep record number as the last comparison key, so scheduling cannot affect ties.
-use super::{Ent, Index, contains_ci};
+use super::{Ent, Index, contains_ci, bigram_mask};
 use rayon::prelude::*;
 use std::{collections::BinaryHeap, sync::OnceLock};
 
@@ -37,7 +37,12 @@ fn shard(idx: &Index, entries: &[Ent], offset: usize, terms: &[String]) -> Best 
     let first = terms[0].as_bytes();
     // Lowercasing an ASCII name can never produce a non-ASCII query term.
     let ascii_terms = terms.iter().all(|t| t.is_ascii());
+    let required = terms.iter().fold(0, |bits, t| bits | bigram_mask(t));
+    let masks = &idx.bigrams[offset..offset + entries.len()];
     for (i, e) in entries.iter().enumerate() {
+        if required != 0 && masks[i] & required != required {
+            continue;
+        }
         if e.len == 0 {
             continue;
         }

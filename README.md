@@ -12,6 +12,7 @@
 | --- | --- |
 | [Adaptive search threads](plugins/rust-search/src/budget.rs) | The search service reuses up to four workers per drive. The limit drops to two when CPU usage reaches 75% or RAM usage reaches 85%, and to one at 90% CPU or 93% RAM. |
 | [Search delay](common/src/search.rs) | The Alt+Space launcher and the Start menu's executable search wait 200 ms after the last keystroke to avoid repeated searches while you type. |
+| [Bigram filter](plugins/rust-search/src/main.rs) | The index stores a 32-bit mask of adjacent byte pairs for each filename. The search skips names missing a required pair and checks every remaining candidate in full. |
 | [Result ranking](plugins/rust-search/src/candidates.rs) | Each part of the index retains its top 1,000 candidates while counting every match. The service merges the candidates, ranks the best 1,000 by path, and returns up to 100 results. |
 | [Background priority](plugins/rust-search/src/main.rs) | Under heavy load, the service lowers thread priority for index creation, updates, and saves. It restores the previous priority when each task finishes. |
 | [Resource monitoring](plugins/rust-search/src/monitor.rs) | The launcher checks CPU and RAM usage every second. If either reaches 90%, it logs at most one event per minute. |
@@ -22,20 +23,24 @@ The launcher writes to `%LOCALAPPDATA%\WinRust\resource-spikes.log`. Each entry 
 
 To disable logging, set the `WINRUST_NO_MONITOR` environment variable before starting the launcher.
 
-## Search benchmarks
+## Live search benchmarks
 
-We compared both versions on Windows 11 x64 with an Intel Core i7-1165G7 and 8 GB of RAM. The table shows median search times after warm-up on an index of 300,000 synthetic filenames. Timings exclude the typing delay and screen rendering.
+On a Windows 11 PC with 8 GB of RAM and an Intel Core i7-1165G7, the bigram filter cut median search time for `report` from **211.01 ms to 52.96 ms**. A second run took **51.85 ms**. The service loaded a snapshot of 7,509,414 entries from the system drive.
 
-| Query | Matches | Upstream, 8 threads (ms) | This version, 4 threads (ms) |
-| --- | ---: | ---: | ---: |
-| `report` | 300,000 | 13.172 | 3.330 |
-| `299999` | 1 | 1.952 | 2.300 |
-| Thai text | 300 | 9.535 | 0.493 |
-| `missing` | 0 | 1.818 | 2.203 |
+| Query | Matches | Upstream v0.8.3 (ms) | Before filter (ms) | With filter (ms) | Repeat (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `notepad.exe` | 11 | 62.58 | 150.18 | 40.76 | 36.18 |
+| `report` | 11,895 | 79.60 | 211.01 | 52.96 | 51.85 |
+| `main.rs` | 243 | 70.26 | 173.37 | 40.84 | 57.06 |
+| Thai text | 9 | 175.60 | 73.12 | 17.63 | 18.22 |
 
-For `report`, peak temporary heap use fell from 11.87 MiB to about 80 KiB. Searches with one match or no matches took slightly longer. The benchmark measures extra heap allocations during a search. It does not measure total system RAM use or application startup time.
+We measured each request through the search service's named pipe after warm-up. The last three columns show medians of seven requests each. The [previous build](https://github.com/Wariddon/WinRust-8GB/tree/7f4c847e1bb919916e8165f9a553d7e6eef46b36) and both filtered runs returned the same results in the same order for all four queries. The times exclude the 200 ms typing delay and screen rendering.
 
-[Reproduce the benchmarks](bench-8gb/README.md) · [Results for all load levels](bench-8gb/summary.csv) · [Original documentation](README.upstream.md)
+The upstream column gives historical context from five requests per query on the same PC. The live index and system load changed between sessions. For example, `main.rs` had 226 matches in the upstream run and 243 in the three later runs.
+
+**Memory cost.** The filter uses four bytes per index slot. The search process used 29.84 MiB more private committed memory after the change. The service rebuilds the masks from existing snapshots without changing the on-disk format. Single-character ASCII queries still require a full scan.
+
+[Raw live timings](bench-8gb/live-search.csv) · [Benchmark methods](bench-8gb/README.md) · [Earlier synthetic results](bench-8gb/summary.csv)
 
 ## License and attribution
 
