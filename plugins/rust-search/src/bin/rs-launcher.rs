@@ -9,6 +9,10 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 #[path = "../common.rs"]
 mod common;
+#[path = "../load.rs"]
+mod load;
+#[path = "../monitor.rs"]
+mod monitor;
 #[path = "../regsweep.rs"]
 mod regsweep;
 #[path = "../run.rs"]
@@ -228,6 +232,7 @@ unsafe fn start_anim(h: HWND) {
 }
 
 unsafe fn show(h: HWND, run: bool) {
+    invalidate_query(h);
     load_mods(h);
     if run {
         let p = run::programs(); // a few thousand names, ~10 ms: fresh on every open, so new installs show up
@@ -267,6 +272,7 @@ unsafe fn show(h: HWND, run: bool) {
 }
 
 unsafe fn hide(h: HWND) {
+    invalidate_query(h);
     st(|s| s.ta = 0.0);
     start_anim(h);
 }
@@ -318,6 +324,11 @@ const WM_RESULTS: u32 = WM_APP + 8;
 static QUERY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static ANSWER: std::sync::Mutex<Option<(u64, Vec<String>)>> = std::sync::Mutex::new(None);
 
+unsafe fn invalidate_query(h: HWND) {
+    KillTimer(h, T_DEBOUNCE);
+    QUERY_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
 unsafe fn refresh(h: HWND) {
     use std::sync::atomic::Ordering::SeqCst;
     let q = st(|s| String::from_utf16_lossy(&s.text));
@@ -331,6 +342,7 @@ unsafe fn refresh(h: HWND) {
     std::thread::spawn(move || {
         let mut res = quick::answers(&q, &mods, winrust_common::proc::list);
         res.extend(mods_rt::search_rows(&q, &scripts));
+        if QUERY_SEQ.load(SeqCst) != seq { return; }
         res.extend(ask(&q));
         if QUERY_SEQ.load(SeqCst) == seq {
             *ANSWER.lock().unwrap() = Some((seq, res));
@@ -750,7 +762,7 @@ unsafe fn backspace(h: HWND, word: bool) {
 
 unsafe fn text_changed(h: HWND) {
     st(|s| s.all = false);
-    QUERY_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst); // any answer still in flight is for older text
+    invalidate_query(h);
     if st(|s| s.rename.is_some()) {
         // editing a file name: the results must stay put
     } else if st(|s| s.run) {
@@ -758,16 +770,12 @@ unsafe fn text_changed(h: HWND) {
         let (res, src): (Vec<_>, Vec<_>) = st(|s| run::suggest(&String::from_utf16_lossy(&s.text), &run::history(), &s.programs)).into_iter().unzip();
         apply_results(h, res);
         st(|s| s.run_src = src);
-    } else if st(|s| s.text.is_empty()) {
-        KillTimer(h, T_DEBOUNCE);
-        st(|s| {
-            s.results.clear();
-            (s.top, s.sel, s.sel_f) = (0, 0, 0.0);
-            s.th = target_height(s);
-        });
-        start_anim(h);
     } else {
-        SetTimer(h, T_DEBOUNCE, 70, None); // wait for a pause in typing before asking
+        // Enter must never open a result from the previous text during debounce.
+        if st(|s| !s.results.is_empty()) { apply_results(h, vec![]); }
+        if st(|s| !s.text.is_empty()) {
+            SetTimer(h, T_DEBOUNCE, winrust_common::search::DEBOUNCE_MS, None);
+        }
     }
     ime_follow(h); // the caret moved with the text: keep the candidate list under it
     InvalidateRect(h, null(), 0);
@@ -832,7 +840,7 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             match wp {
                 T_DEBOUNCE => {
                     KillTimer(h, T_DEBOUNCE);
-                    refresh(h);
+                    if st(|s| s.ta > 0.0 && !s.run && s.rename.is_none() && !s.text.is_empty()) { refresh(h); }
                 }
                 T_ANIM => step(h),
                 mods_rt::T_MODS => mods_rt::tick(),
@@ -1205,7 +1213,7 @@ unsafe fn begin_rename(h: HWND, p: &str) {
         ask_box(h, winrust_common::t!("Это защищённое системное расположение.", "This is a protected system location.", ja: "これは保護されたシステムの場所です。", pt: "Este é um local protegido do sistema.", zh: "这是受保护的系统位置。", es: "Esta es una ubicación protegida del sistema.", de: "Dies ist ein geschützter Systemspeicherort.", fr: "Cet emplacement système est protégé.", tr: "Burası korumalı bir sistem konumu.", tw: "這是受保護的系統位置。"), MB_OK | MB_ICONWARNING);
         return;
     }
-    KillTimer(h, T_DEBOUNCE);
+    invalidate_query(h);
     st(|s| {
         let name = p.rsplit('\\').next().unwrap_or(p);
         s.saved = std::mem::replace(&mut s.text, name.encode_utf16().collect());
@@ -2123,6 +2131,7 @@ fn main() {
             MessageBoxW(null_mut(), wide(winrust_common::t!("Alt+Space занят (запускатель уже работает?)", "Alt+Space is taken (is the launcher already running?)", ja: "Alt+Space は使用中です（ランチャーが既に実行中では？）", pt: "Alt+Space está em uso (o iniciador já está em execução?)", zh: "Alt+Space 已被占用（启动器是否已在运行？）", es: "Alt+Espacio ya está en uso (¿el buscador ya está abierto?)", de: "Alt+Space ist belegt (läuft der Launcher bereits?)", fr: "Alt+Espace est déjà utilisé (le lanceur est-il déjà en cours d’exécution ?)", tr: "Alt+Space kullanımda (başlatıcı zaten açık olabilir mi?)", tw: "Alt+Space 已被佔用（啟動器是否已在執行中？）")).as_ptr(), wide("rs launcher").as_ptr(), MB_ICONERROR);
             return;
         }
+        monitor::start();
         load_mods(main);
         run_startups(&st(|s| s.mods.clone()));
         // SearchHost is started by svchost as a packaged app, which ignores the IFEO block the installer sets: end it whenever it appears.

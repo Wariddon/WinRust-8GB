@@ -15,6 +15,9 @@ use std::{
     time::{Duration, Instant},
 };
 mod common;
+mod budget;
+mod candidates;
+mod load;
 use common::*;
 use windows_sys::Win32::{
     Foundation::*,
@@ -105,27 +108,6 @@ impl Index {
     /// (parent record, name) of a live record.
     fn get(&self, rec: u32) -> Option<(u32, &str)> {
         self.ents.get(rec as usize).filter(|e| e.len > 0).map(|e| (e.parent, self.name(e)))
-    }
-
-    /// `f(record number, name)` over every live entry, split across all cores; results keep record order.
-    fn par_filter_map<T: Send>(&self, f: impl Fn(u32, &str) -> Option<T> + Sync) -> Vec<T> {
-        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
-        let chunk = self.ents.len().div_ceil(threads).max(1);
-        std::thread::scope(|s| {
-            let f = &f;
-            let jobs: Vec<_> = self
-                .ents
-                .chunks(chunk)
-                .enumerate()
-                .map(|(ci, c)| {
-                    s.spawn(move || {
-                        let live = c.iter().enumerate().filter(|(_, e)| e.len > 0);
-                        live.filter_map(|(i, e)| f((ci * chunk + i) as u32, self.name(e))).collect::<Vec<T>>()
-                    })
-                })
-                .collect();
-            jobs.into_iter().flat_map(|j| j.join().unwrap()).collect()
-        })
     }
 
     fn compact(&mut self) {
@@ -316,6 +298,7 @@ fn tail(drive: char, sh: &Mutex<Shared>) {
         }
         let b = &buf[..n as usize];
         usn = i64::from_le_bytes(b[..8].try_into().unwrap());
+        let _priority = budget::background();
         let mut g = sh.lock().unwrap();
         if b.len() > 8 {
             records(b, |frn, parent, reason, name| {
@@ -347,6 +330,7 @@ fn maintain(drive: char, sh: Arc<Mutex<Shared>>) {
         loop {
             match open_volume(drive).and_then(|h| {
                 // cursor first, then scan: nothing is missed
+                let _priority = budget::background();
                 let r = journal(h).and_then(|j| scan(h).map(|idx| (idx, j)));
                 unsafe { CloseHandle(h) };
                 r
@@ -445,23 +429,11 @@ fn contains_ci(name: &str, t: &str) -> bool {
 
 /// Ranked paths (exact name, then name starts with first term, then the rest; shorter names first) and total hit count.
 fn query(idx: &Index, drive: char, terms: &[String]) -> (Vec<String>, usize) {
-    // Shortcuts (.lnk) are candidates first: Start Menu entries are how apps get found, and a plain
-    // name-length cut could drop "Google Chrome.lnk" behind hundreds of chrome_*.pak files.
-    let mut hits: Vec<(u8, u8, usize, u32)> = idx.par_filter_map(|rec, n| {
-        if !terms.iter().all(|t| contains_ci(n, t)) {
-            return None;
-        }
-        let n = n.to_lowercase(); // only for the few hits
-        let rank = if n == terms[0] { 0 } else if n.starts_with(&terms[0]) { 1 } else { 2 };
-        Some((!(n.ends_with(".lnk") || n.ends_with(".exe")) as u8, rank, n.len(), rec))
-    });
-    let total = hits.len();
-    // shortcut: ties beyond the best CAND candidates are cut in arbitrary order; raise CAND if that ever shows.
-    const CAND: usize = 1000;
-    if hits.len() > CAND {
-        hits.select_nth_unstable(CAND - 1);
-        hits.truncate(CAND);
-    }
+    query_with_limit(idx, drive, terms, budget::workers(idx.ents.len()))
+}
+
+fn query_with_limit(idx: &Index, drive: char, terms: &[String], workers: usize) -> (Vec<String>, usize) {
+    let candidates::Best { hits, total } = candidates::scan(idx, terms, workers);
     // Order: Start Menu apps, other shortcuts (.lnk), .exe files, everything else; inside a tier by name match rank;
     // ties: OS component stores (WinSxS, WindowsApps) last, then shorter paths first.
     let mut paths: Vec<(u8, u8, u8, usize, String)> = hits
@@ -509,16 +481,19 @@ fn pipe_security(allow: Option<&str>) -> Result<Option<SECURITY_ATTRIBUTES>, Str
 }
 
 fn serve(drive: char, allow: Option<String>) -> Result<(), String> {
+    budget::start();
     let sa = pipe_security(allow.as_deref())?;
     let h = open_volume(drive)?;
     let j = journal(h)?; // read the cursor BEFORE scanning so no change is missed
     let t = Instant::now();
     // A saved snapshot is only a head start: the journal replays everything that changed since it was written.
+    let init_priority = budget::background();
     let (idx, usn, how) = match load_saved(drive, &j) {
         Some((idx, usn)) => (idx, usn, "loaded"),
         None => (scan(h)?, j.NextUsn, "scanned"),
     };
     unsafe { CloseHandle(h) };
+    drop(init_priority);
     eprintln!("{how} {} entries in {:?}, serving {}", idx.len(), t.elapsed(), pipe_name(drive));
     let idx = Arc::new(Mutex::new(Shared { idx, jid: j.UsnJournalID, usn, dirty: how == "scanned" }));
 
@@ -526,7 +501,10 @@ fn serve(drive: char, allow: Option<String>) -> Result<(), String> {
     thread::spawn(move || maintain(drive, sh));
     let sh = idx.clone();
     thread::spawn(move || loop {
-        save(drive, &sh);
+        {
+            let _priority = budget::background();
+            save(drive, &sh);
+        }
         thread::sleep(SAVE_EVERY);
     });
 

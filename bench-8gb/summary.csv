@@ -1,0 +1,17 @@
+case,policy,workers,hits,median_ms,avg_cpu_ms,median_peak_bytes
+broad,original,8,300000,13.172,52.951,12443400
+broad,normal,4,300000,3.33,8.898,81984
+broad,busy,2,300000,4.234,8.681,81984
+broad,critical,1,300000,7.41,7.378,81984
+rare,original,8,1,1.952,9.332,1515
+rare,normal,4,1,2.3,7.27,324
+rare,busy,2,1,2.822,6.185,324
+rare,critical,1,1,5.309,5.208,324
+unicode,original,8,300,9.535,58.146,25899
+unicode,normal,4,300,0.493,1.383,27243
+unicode,busy,2,300,0.682,1.18,27243
+unicode,critical,1,300,1.041,1.139,27243
+none,original,8,0,1.818,9.223,1515
+none,normal,4,0,2.203,7.27,54
+none,busy,2,0,2.797,5.425,54
+none,critical,1,0,4.963,4.666,27

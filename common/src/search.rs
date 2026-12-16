@@ -8,6 +8,9 @@ use std::{
 };
 use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
 
+/// Quiet period shared by Alt+Space and the Start menu file search.
+pub const DEBOUNCE_MS: u32 = 200;
+
 const ERROR_PIPE_BUSY: i32 = 231;
 const PIPE_RETRY_ATTEMPTS: usize = 25;
 const PIPE_RETRY_DELAY: Duration = Duration::from_millis(5);

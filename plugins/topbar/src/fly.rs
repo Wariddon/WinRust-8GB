@@ -720,7 +720,7 @@ fn loose_worker() -> &'static (Mutex<Option<(u64, String, isize)>>, Condvar) {
         let pair = (Mutex::new(None), Condvar::new());
         std::thread::spawn(|| {
             let rs = PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or_default()).join(r"rs-search\rs.exe");
-            let (lock, cvar) = LOOSE_WORK.get().unwrap();
+            let (lock, cvar) = loose_worker(); // wait until OnceLock publishes the pair
             let mut last_done = 0u64;
             loop {
                 let (gen_, q, hw) = {
@@ -734,8 +734,8 @@ fn loose_worker() -> &'static (Mutex<Option<(u64, String, isize)>>, Condvar) {
                         g = cvar.wait(g).unwrap();
                     }
                 };
-                // Debounce 150ms: if another keystroke arrives during the wait, wake up and restart on the newer query.
-                let (g, _) = cvar.wait_timeout_while(lock.lock().unwrap(), std::time::Duration::from_millis(150), |req| {
+                // Debounce: if another keystroke arrives during the wait, wake up and restart on the newer query.
+                let (g, _) = cvar.wait_timeout_while(lock.lock().unwrap(), std::time::Duration::from_millis(winrust_common::search::DEBOUNCE_MS.into()), |req| {
                     req.as_ref().is_none_or(|(gn, ..)| *gn == gen_)
                 }).unwrap();
                 if g.as_ref().is_some_and(|(gn, ..)| *gn != gen_) {
@@ -743,7 +743,7 @@ fn loose_worker() -> &'static (Mutex<Option<(u64, String, isize)>>, Condvar) {
                 }
                 drop(g);
                 last_done = gen_;
-                if q.chars().count() < 2 || !rs.is_file() {
+                if EXE_GEN.load(Relaxed) != gen_ || q.chars().count() < 2 || !rs.is_file() {
                     continue;
                 }
                 // straight to the service's pipe: no rs.exe process per query (and no full disk scan when the service is down)
