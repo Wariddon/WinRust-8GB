@@ -1,8 +1,12 @@
-# วัด WinRust Search บน Windows x64
+# Benchmark WinRust Search on Windows x64
 
-เทียบกับ WinRust v0.8.3 ที่ 544e8c9194aee47f280dd52441d1fbc4d0aa9f1e ต้องมี Git, Python 3 และ Rust 2024 พร้อมตัวลิงก์ของ Windows สคริปต์ใช้ git show อ่านรุ่นต้นฉบับและใช้ไฟล์ในโฟลเดอร์นี้เป็นรุ่นแก้ จึงต้องเก็บประวัติ commit ข้างต้นไว้
+This benchmark compares the current working tree with [WinRust v0.8.3](https://github.com/Lemxy/WinRust/tree/544e8c9194aee47f280dd52441d1fbc4d0aa9f1e). The script reads the original source with `git show`, so your clone must include commit `544e8c9194aee47f280dd52441d1fbc4d0aa9f1e`.
 
-เปิด PowerShell ที่โฟลเดอร์ WinRust-8GB แล้วรัน
+## Run the benchmark
+
+Install Git, Python 3, and a Rust toolchain that supports the 2024 edition with a Windows linker. Open PowerShell at the repository root. Choose a fresh output directory for each run to avoid overwriting previous CSV files.
+
+For the GNU toolchain, run the following commands.
 
 ```powershell
 $env:BENCH_TOOLCHAIN = 'stable-x86_64-pc-windows-gnu'
@@ -12,16 +16,24 @@ $env:Path = "$(rustc +stable-x86_64-pc-windows-gnu --print sysroot)\lib\rustlib\
 python -X utf8 bench-8gb/run.py ..\bench-repeat
 ```
 
-ถ้าใช้ MSVC พร้อม Visual Studio Build Tools ให้เปิด PowerShell ใหม่แล้วรันบรรทัด python อย่างเดียว เลือกโฟลเดอร์ผลลัพธ์ใหม่ในแต่ละรอบเพราะชื่อไฟล์ CSV จะซ้ำกัน
+If you use MSVC with Visual Studio Build Tools, open a fresh PowerShell session at the repository root and run only the Python command.
 
-- โปรแกรมสร้าง crate แยกที่ bench-build โดยดึงโค้ด Index และ query จากทั้งสองรุ่น รวมถึง candidates และกฎเลือกจำนวนเธรดจากรุ่นแก้ ปรับการมองเห็นฟังก์ชันเพื่อให้เรียกเปรียบเทียบได้
-- สร้างชื่อจำลอง 300,000 ชื่อบน RAM โดยใช้เลขลำดับเดียวกันทั้งสองรุ่น ตรวจว่าจำนวนผลและรายการที่ส่งกลับตรงกันทุกโหมดก่อนวัด
-- timing.csv มาจาก release ที่ไม่มีตัววัดการจองหน่วยความจำ หมุนลำดับ 4 โหมด 12 รอบ รอบละ 12 ครั้งต่อโหมด ยกเว้นคำไทยใช้ 32 ครั้งเพื่อลดผลของความละเอียดตัวจับเวลา CPU
-- heap.csv มาจาก release อีกชุดที่นับไบต์ที่ขอผ่าน Rust global allocator นับตั้งแต่หลังสร้างดัชนีและอุ่นเครื่อง 3 รอบต่อโหมด ไม่รวม stack, ระบบปฏิบัติการ, หน่วยความจำที่จองก่อนเริ่ม และค่าใช้จ่ายภายใน allocator
-- summary.csv สรุปค่ามัธยฐานของเวลาเฉลี่ยต่อครั้งในแต่ละรอบ เวลา CPU เฉลี่ยจาก GetProcessTimes และมัธยฐานของยอดใช้ heap เพิ่มสูงสุด
-- typing.csv จำลองเวลาพิมพ์ rustcode จากค่าที่อ่านในซอร์ส ไม่ได้ส่งคีย์ให้หน้าต่างจริง
+## How the comparison works
 
-ตรวจโปรแกรมทั้งสองตัวและ Topbar โดยไม่ติดตั้ง
+The script creates a separate Rust crate in `bench-build` under the output directory. It extracts the index and query code from both versions, along with the new candidate ranking and worker limits. It adjusts visibility so the benchmark can call both implementations.
+
+Both indexes contain the same 300,000 synthetic filenames. Before measuring each query, the benchmark checks that every worker configuration returns the same match count and ordered results as the original. It uses simulated CPU and RAM levels to select worker limits.
+
+| Output | What it measures |
+| --- | --- |
+| `timing.csv` | Search times from a release build without allocation tracking. The four configurations rotate over 12 rounds. Each runs 12 searches per round, or 32 for the Thai query to reduce the effect of CPU timer resolution. |
+| `heap.csv` | Peak additional bytes requested through Rust's global allocator in a separate release build. Three rounds per configuration run after indexing and warm-up. The measurements exclude stack space, operating system memory, earlier allocations, and allocator overhead. |
+| [summary.csv](summary.csv) | Median of the per-round mean search times, mean CPU time per query from `GetProcessTimes`, and median peak additional heap usage. |
+| `typing.csv` | Simulated request counts for typing `rustcode` at different speeds, using the delays in the source code. The script sends no keystrokes to the desktop. |
+
+## Build and test
+
+From the repository root, use the GNU environment settings above to test and build `rs` and `rs-launcher`, then check Topbar. These commands leave the installed desktop unchanged.
 
 ```powershell
 Set-Location plugins/rust-search
@@ -31,4 +43,4 @@ Set-Location ../topbar
 cargo +stable-x86_64-pc-windows-gnu check --locked -j 1 --bins
 ```
 
-ถ้านำรุ่นนี้ไปเปิดใช้งานในอนาคต Launcher จะเขียนบันทึกลง %LOCALAPPDATA%\WinRust\resource-spikes.log เฉพาะเมื่อ CPU หรือ RAM ถึง 90% ตั้งตัวแปร WINRUST_NO_MONITOR ก่อนเปิด Launcher เพื่อปิดการเก็บบันทึก
+When running the modified launcher, CPU or RAM usage of 90% or higher can trigger a local entry in `%LOCALAPPDATA%\WinRust\resource-spikes.log`. Set `WINRUST_NO_MONITOR` before starting the launcher to disable logging.
