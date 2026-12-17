@@ -30,22 +30,69 @@ use windows_sys::Win32::{
     System::{IO::DeviceIoControl, Ioctl::*, Pipes::*},
 };
 
-/// Compact file index. A file's slot is its MFT record number (the low 48 bits of the FRN; the sequence
-/// number is dropped), so lookup is a plain Vec index. Names live in one byte arena instead of one
-/// String each. ~12 bytes per slot + the name bytes, about a third of a HashMap<u64, (u64, String)>.
+/// Compact file index. MFT record numbers address slots directly. Only the
+/// in-memory representation is packed. RSIDX001 keeps its 12-byte disk slots.
 #[derive(Clone, Copy, Default)]
-#[repr(C, packed(2))] // 10 bytes, not 12: ~3 MB less per 1.6 M slots (the snapshot file keeps its 12-byte slots)
 struct Ent {
-    parent: u32, // parent's record number
-    off: u32,    // name offset in the arena
-    len: u16,    // name length in bytes; 0 = slot unused
+    off: u32,
+    meta: u32,
 }
 
-const _: () = assert!(size_of::<Ent>() == 10);
+const _: () = assert!(size_of::<Ent>() == 8);
+const WIDE: u32 = 0xf000_0000; // low 28 bits cover every possible slot, up to MAX_REC
+
+#[derive(Default)]
+struct Metadata {
+    // Inline: 24-bit parent and byte length 1..239. Larger values are lossless.
+    // Vacant overflow cells link to the next free cell to bound rename churn.
+    wide: Vec<(u32, u16)>,
+    free: Option<u32>,
+}
+
+impl Metadata {
+    fn pack(&mut self, parent: u32, len: u16) -> u32 {
+        if len == 0 { return 0; }
+        if parent < 1 << 24 && len < 240 {
+            return parent | (len as u32) << 24;
+        }
+        if let Some(i) = self.free {
+            let cell = &mut self.wide[i as usize];
+            self.free = cell.0.checked_sub(1);
+            *cell = (parent, len);
+            return WIDE | i;
+        }
+        let i = self.wide.len();
+        assert!(i < MAX_REC);
+        self.wide.push((parent, len));
+        WIDE | i as u32
+    }
+
+    #[inline]
+    fn unpack(&self, meta: u32) -> (u32, u16) {
+        if meta < WIDE {
+            (meta & 0x00ff_ffff, (meta >> 24) as u16)
+        } else {
+            self.wide[(meta & !WIDE) as usize]
+        }
+    }
+
+    fn release(&mut self, meta: u32) -> usize {
+        let len = self.unpack(meta).1;
+        if meta >= WIDE {
+            let i = meta & !WIDE;
+            self.wide[i as usize] = (self.free.map_or(0, |next| next + 1), 0);
+            self.free = Some(i);
+        }
+        len as usize
+    }
+}
 
 #[derive(Default)]
 struct Index {
     ents: Vec<Ent>,
+    metadata: Metadata,
+    // One bit per record for skipping ASCII-only names on Unicode queries.
+    non_ascii: Vec<u64>,
     // Snapshot names are immutable. All journal changes append to the owned tail.
     prefix: Option<Box<dyn AsRef<[u8]> + Send + Sync>>,
     split: usize,
@@ -64,8 +111,13 @@ const MAX_REC: usize = 1 << 28; // ignore absurd record numbers rather than allo
 /// Collisions only admit extra candidates, which still get an exact check.
 /// Unicode uses the same whole-name lowercasing as the matcher.
 fn bigram_mask(text: &str) -> u32 {
+    name_filter(text).0
+}
+
+fn name_filter(text: &str) -> (u32, bool) {
     let folded;
-    let bytes = if text.is_ascii() {
+    let ascii = text.is_ascii();
+    let bytes = if ascii {
         text.as_bytes()
     } else {
         folded = text.to_lowercase();
@@ -76,7 +128,7 @@ fn bigram_mask(text: &str) -> u32 {
         let key = u16::from_le_bytes([w[0].to_ascii_lowercase(), w[1].to_ascii_lowercase()]) as u32;
         mask |= 1 << (key.wrapping_mul(0x9e37_79b1) >> 27);
     }
-    mask
+    (mask, !ascii)
 }
 
 impl Index {
@@ -86,6 +138,12 @@ impl Index {
 
     fn len(&self) -> usize {
         self.live
+    }
+
+    fn mark_unicode(bits: &mut [u64], rec: usize, unicode: bool) {
+        let flag = 1u64 << (rec % 64);
+        let word = &mut bits[rec / 64];
+        if unicode { *word |= flag; } else { *word &= !flag; }
     }
 
     fn insert(&mut self, frn: u64, parent: u64, name: &str) {
@@ -108,8 +166,9 @@ impl Index {
             }
             self.ents.resize(rec + 1, Ent::default());
             self.bigrams.resize(rec + 1, 0);
+            self.non_ascii.resize(rec / 64 + 1, 0);
         }
-        let old = self.ents[rec].len as usize;
+        let old = self.metadata.release(self.ents[rec].meta);
         if old > 0 {
             self.garbage += old;
         } else {
@@ -120,8 +179,11 @@ impl Index {
         }
         let off = (self.split + self.arena.len()) as u32;
         self.arena.extend_from_slice(name.as_bytes());
-        self.bigrams[rec] = bigram_mask(name);
-        self.ents[rec] = Ent { parent: (parent & REC_MASK) as u32, off, len: name.len() as u16 };
+        let (mask, unicode) = name_filter(name);
+        self.bigrams[rec] = mask;
+        Self::mark_unicode(&mut self.non_ascii, rec, unicode);
+        let meta = self.metadata.pack((parent & REC_MASK) as u32, name.len() as u16);
+        self.ents[rec] = Ent { off, meta };
         // a dead name is kept until it is an eighth of the arena (was a third: ~4 MB held for nothing on a busy disk)
         if self.garbage > (2 << 20) && self.garbage * 8 > self.split + self.arena.len() {
             self.compact();
@@ -129,11 +191,13 @@ impl Index {
     }
 
     fn remove(&mut self, frn: u64) {
-        if let Some(e) = self.ents.get_mut((frn & REC_MASK) as usize) {
-            if e.len > 0 {
-                self.garbage += e.len as usize;
-                e.len = 0;
-                self.bigrams[(frn & REC_MASK) as usize] = 0;
+        let rec = (frn & REC_MASK) as usize;
+        if let Some(e) = self.ents.get_mut(rec) {
+            if e.meta != 0 {
+                self.garbage += self.metadata.release(e.meta);
+                e.meta = 0;
+                self.bigrams[rec] = 0;
+                Self::mark_unicode(&mut self.non_ascii, rec, false);
                 self.live -= 1;
             }
         }
@@ -150,7 +214,7 @@ impl Index {
     #[inline]
     fn name_with_base<'a>(&'a self, base: &'a [u8], e: &Ent) -> &'a str {
         let start = e.off as usize;
-        let len = e.len as usize;
+        let len = self.metadata.unpack(e.meta).1 as usize;
         let bytes = if start < self.split {
             &base[start..start + len]
         } else {
@@ -162,17 +226,17 @@ impl Index {
 
     /// (parent record, name) of a live record.
     fn get(&self, rec: u32) -> Option<(u32, &str)> {
-        self.ents.get(rec as usize).filter(|e| e.len > 0).map(|e| (e.parent, self.name(e)))
+        self.ents.get(rec as usize).filter(|e| e.meta != 0).map(|e| (self.metadata.unpack(e.meta).0, self.name(e)))
     }
 
     fn compact(&mut self) {
         let base = self.prefix.as_deref().map_or(&[][..], AsRef::as_ref);
         let mut arena = Vec::with_capacity((self.split + self.arena.len()).saturating_sub(self.garbage));
-        for e in self.ents.iter_mut().filter(|e| e.len > 0) {
+        for e in self.ents.iter_mut().filter(|e| e.meta != 0) {
             let s = e.off as usize;
             let off = arena.len() as u32;
             let (src, pos) = if s < self.split { (base, s) } else { (self.arena.as_slice(), s - self.split) };
-            arena.extend_from_slice(&src[pos..pos + e.len as usize]);
+            arena.extend_from_slice(&src[pos..pos + self.metadata.unpack(e.meta).1 as usize]);
             e.off = off;
         }
         self.prefix = None;
@@ -189,9 +253,10 @@ impl Index {
             w.write_all(&v.to_le_bytes())?;
         }
         for e in &self.ents {
-            w.write_all(&e.parent.to_le_bytes())?;
+            let (parent, len) = self.metadata.unpack(e.meta);
+            w.write_all(&parent.to_le_bytes())?;
             w.write_all(&e.off.to_le_bytes())?;
-            w.write_all(&e.len.to_le_bytes())?;
+            w.write_all(&len.to_le_bytes())?;
             w.write_all(&[0, 0])?;
         }
         w.write_all(self.base())?;
@@ -219,20 +284,27 @@ impl Index {
         let arena = &b[HEADER + n_ents * 12..];
         let (mut ents, mut seen, mut used) = (Vec::with_capacity(n_ents), 0usize, 0usize);
         let mut bigrams = vec![0; n_ents];
+        let mut metadata = Metadata::default();
+        let mut non_ascii = vec![0; n_ents.div_ceil(64)];
         for c in b[HEADER..HEADER + n_ents * 12].as_chunks::<12>().0 {
-            let e = Ent { parent: u32::from_le_bytes(c[0..4].try_into().unwrap()), off: u32::from_le_bytes(c[4..8].try_into().unwrap()), len: u16::from_le_bytes(c[8..10].try_into().unwrap()) };
-            if e.len > 0 {
-                let name = arena.get(e.off as usize..e.off as usize + e.len as usize)?;
-                bigrams[ents.len()] = bigram_mask(std::str::from_utf8(name).ok()?);
+            let parent = u32::from_le_bytes(c[0..4].try_into().unwrap());
+            let off = u32::from_le_bytes(c[4..8].try_into().unwrap());
+            let len = u16::from_le_bytes(c[8..10].try_into().unwrap());
+            if len > 0 {
+                let bytes = arena.get(off as usize..off as usize + len as usize)?;
+                let name = std::str::from_utf8(bytes).ok()?;
+                let (mask, unicode) = name_filter(name);
+                bigrams[ents.len()] = mask;
+                if unicode { Self::mark_unicode(&mut non_ascii, ents.len(), true); }
                 seen += 1;
-                used += e.len as usize;
+                used += len as usize;
             }
-            ents.push(e);
+            ents.push(Ent { off, meta: metadata.pack(parent, len) });
         }
         if seen != live || used > arena_len {
             return None;
         }
-        Some((Index { ents, bigrams, live, garbage: arena_len - used, ..Index::default() }, jid, usn, arena))
+        Some((Index { ents, metadata, non_ascii, bigrams, live, garbage: arena_len - used, ..Index::default() }, jid, usn, arena))
     }
 
     /// Drop the slack left by growth; call once after the initial scan.
@@ -240,6 +312,7 @@ impl Index {
         self.compact();
         self.ents.shrink_to_fit();
         self.bigrams.shrink_to_fit();
+        self.non_ascii.shrink_to_fit();
         self.arena.shrink_to_fit();
     }
 }
@@ -884,7 +957,7 @@ mod tests {
                 }
             }
             for (i, e) in index.ents.iter().enumerate() {
-                if e.len == 0 {
+                if e.meta == 0 {
                     assert_eq!(index.bigrams[i], 0);
                 } else {
                     assert_eq!(index.bigrams[i], bigram_mask(index.name(e)));
@@ -909,6 +982,69 @@ mod tests {
         }
         idx.bigrams.fill(u32::MAX);
         assert_eq!(query(&idx, 'C', &split_terms("unrelated"), &[]).1, 0);
+    }
+
+    #[test]
+    fn packed_slots_preserve_boundaries_reuse_and_snapshot_format() {
+        let mut idx = Index::new();
+        let long = "ไทย".repeat(30);
+        idx.insert(1, 0x00ff_ffff, &"a".repeat(239));
+        assert!(idx.metadata.wide.is_empty());
+        idx.insert(2, 0, &"b".repeat(240));
+        idx.insert(3, 0x0100_0000, "short");
+        idx.insert(4, u32::MAX as u64, &long);
+        assert_eq!(idx.metadata.wide.len(), 3);
+        idx.remove(2);
+        idx.insert(3, 5, "small");
+        idx.insert(2, 1, &"z".repeat(u16::MAX as usize));
+        idx.insert(5, 1, &long);
+        assert_eq!(idx.metadata.wide.len(), 3);
+        idx.compact();
+        let bytes = snapshot(&idx);
+        let (back, _, _) = Index::read_from(&bytes).unwrap();
+        assert_eq!(bytes, snapshot(&back));
+        for index in [&idx, &back] {
+            assert_eq!(index.get(1), Some((0x00ff_ffff, "a".repeat(239).as_str())));
+            assert_eq!(index.get(2), Some((1, "z".repeat(u16::MAX as usize).as_str())));
+            assert_eq!(index.get(3), Some((5, "small")));
+            assert_eq!(index.get(4), Some((u32::MAX, long.as_str())));
+            assert_eq!(index.get(5), Some((1, long.as_str())));
+        }
+    }
+
+    #[test]
+    fn unicode_shard_boundaries_renames_and_removals_match_full_scan() {
+        let mut idx = Index::new();
+        for i in 0..=257 {
+            idx.insert(i, 0, if i % 3 == 0 { "ไทย.TXT" } else { "file.txt" });
+        }
+        for i in [1, 63, 64, 65, 127, 128, 129, 192, 193, 255, 256, 257] {
+            idx.insert(i, 0, "ใหม่ไทย.TXT");
+        }
+        idx.insert(0, 0, "now-ascii.txt");
+        idx.remove(64);
+        idx.insert(128, 0, "Ελληνικά");
+        idx.compact();
+        let (back, _, _) = Index::read_from(&snapshot(&idx)).unwrap();
+        for index in [&idx, &back] {
+            for rec in 0..index.ents.len() {
+                let marked = index.non_ascii[rec / 64] & (1 << (rec % 64)) != 0;
+                assert_eq!(marked, index.get(rec as u32).is_some_and(|(_, s)| !s.is_ascii()));
+            }
+            for q in ["ไ", "ไทย", "txt ไทย", "ελλ", "ไม่มี"] {
+                let terms = split_terms(q);
+                let expected: Vec<_> = (0..258).filter(|&rec| {
+                    index.get(rec).is_some_and(|(_, name)| terms.iter().all(|t| name.to_lowercase().contains(t)))
+                }).collect();
+                for workers in [1, 2, 3, 4, 7] {
+                    let best = candidates::scan(index, &terms, workers, |_| true);
+                    let mut found: Vec<_> = best.hits.iter().map(|hit| hit.3).collect();
+                    found.sort_unstable();
+                    assert_eq!(found, expected);
+                    assert_eq!(best.total, expected.len());
+                }
+            }
+        }
     }
 
     #[test]

@@ -1,3 +1,5 @@
+> [WinRust 8GB · Performances de la recherche en thaï (en anglais)](README.md#thai-search-on-a-live-windows-drive)
+
 <p align="center"><img src="assets/logo.svg" alt="WinRust" width="140"></p>
 
 <h1 align="center">WinRust</h1>

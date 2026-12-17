@@ -6,6 +6,34 @@
 
 > This repository provides source code for testing. The download links in the upstream README point to Lemxy's releases. To try the changes described here, [build from this repository](bench-8gb/README.md#build-and-test).
 
+## Thai search on a live Windows drive
+
+On an 8 GB Windows 11 PC with about 7.5 million indexed files and folders, median search time for `ไทย` fell from **31.235 ms to 1.715 ms**. A second run took **2.025 ms**. The service now skips ASCII-only filenames whenever a query contains a non-ASCII character.
+
+| Query | Matches | Before (ms) | After (ms) | Repeat (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| `ไทย` | 9 | 31.235 | 1.715 | 2.025 |
+| `เอกสาร` | 28 | 26.095 | 1.860 | 2.170 |
+| `ภาษา` | 2 | 29.030 | 0.940 | 0.955 |
+| `ไ` | 109 | 56.450 | 2.665 | 3.100 |
+| `ง` | 571 | 51.495 | 3.670 | 4.810 |
+| `notepad.exe` | 11 | 46.085 | 44.450 | 46.015 |
+| `report` | 12,073 | 79.135 | 82.595 | 89.225 |
+| `main.rs` | 247 | 74.985 | 73.870 | 68.240 |
+
+**One query regressed.** The median for `report` rose by 4.4% in the first run and 12.8% in the repeat. Its 95th percentile rose from 108.92 ms to 118.18 ms and 114.74 ms.
+
+| Search process memory | Before | After | Repeat |
+| --- | ---: | ---: | ---: |
+| Mean private commit | 108.57 MiB | 94.72 MiB | 94.82 MiB |
+| Mean working set | 240.29 MiB | 238.78 MiB | 238.82 MiB |
+
+Private commit fell by **13.85 MiB**. The working set, which includes resident pages from the mapped index, fell by **1.52 MiB**. The two measures overlap. Neither measures total system RAM.
+
+Each timing is the median of 20 requests through the installed service after warm-up. The test excludes the launcher's typing delay and screen rendering. Across 600 measured requests, each query returned the same count and ordered response in all three runs. The drive stayed live, so index contents and system load could change.
+
+[All ten queries and percentiles](bench-8gb/unicode-live.csv) · [Method and separate synthetic test](bench-8gb/README.md#unicode-search-on-v084)
+
 ## Terminal Eco and the 8 GB build
 
 The new desktop replaces the wallpaper and icon grid with a keyboard launcher. It remembers a project folder and offers a text preview on F3. To try it in a normal window, run these commands from the repository root on Windows with Rust installed.
@@ -19,7 +47,7 @@ The preview opens real files and applications. It leaves the installed shell in 
 
 The search service now maps snapshot names read-only. The optional Sleep and Focus rules require an explicit list of applications. Leave meeting, chat, backup and download applications off that list. The launcher also checks for sustained memory growth, which can have legitimate causes. See the [app policy and search guide](bench-8gb/policy.md).
 
-### Release benchmarks on an 8 GB PC
+### Earlier desktop and synthetic search benchmarks
 
 | Metric | Before | After |
 | --- | ---: | ---: |
@@ -32,7 +60,7 @@ The search service now maps snapshot names read-only. The optional Sleep and Foc
 
 The [desktop measurements](bench-8gb/desktop-results.csv) compare four alternating pairs of classic and Terminal Eco processes on isolated Windows desktops at 1920 × 1080. Each idle sample lasted 12 seconds. The taskbar and other applications were outside the measurement. Working sets include shared pages, so the difference overstates the memory freed across the PC.
 
-The [search and policy measurements](bench-8gb/policy-results.csv) used a separate experiment. Eight pairs of fresh processes read the same 7.48 million synthetic records. Ordered results matched. Timing varied by query, with the Thai query taking 1.4% longer. Sleep and Focus used test workers. The growth detector caught 60 of 80 simulated leaks and flagged 20 of 160 normal traces. These tests do not measure laptop temperature or battery life.
+Before the Unicode optimization, the [search and policy measurements](bench-8gb/policy-results.csv) used a separate experiment. Eight pairs of fresh processes read the same 7.48 million synthetic records. Ordered results matched. Timing varied by query, with the Thai query taking 1.4% longer. Sleep and Focus used test workers. The growth detector caught 60 of 80 simulated leaks and flagged 20 of 160 normal traces. These tests do not measure laptop temperature or battery life.
 
 ## What changed
 
@@ -40,6 +68,8 @@ The [search and policy measurements](bench-8gb/policy-results.csv) used a separa
 | --- | --- |
 | [Adaptive search threads](plugins/rust-search/src/budget.rs) | The search service reuses up to four workers per drive. The limit drops to two when CPU usage reaches 75% or RAM usage reaches 85%, and to one at 90% CPU or 93% RAM. |
 | [Search delay](common/src/search.rs) | The Alt+Space launcher and the Start menu's executable search wait 200 ms after the last keystroke to avoid repeated searches while you type. |
+| [Compact index](plugins/rust-search/src/main.rs) | Common records use 8 bytes for the name offset, parent and length, down from 10. Long names and large parent IDs use a separate table. Existing snapshots remain compatible. |
+| [Unicode queries](plugins/rust-search/src/candidates.rs) | A bitmap marks filenames containing non-ASCII text. The service updates it on inserts, renames and deletions. Selective ASCII queries check groups of eight masks at a time. |
 | [Bigram filter](plugins/rust-search/src/main.rs) | The index stores a 32-bit mask of adjacent byte pairs for each filename. The search skips names missing a required pair and checks every remaining candidate in full. |
 | [Result ranking](plugins/rust-search/src/candidates.rs) | Each part of the index retains its top 1,000 candidates while counting every match. The service merges the candidates, ranks the best 1,000 by path, and returns up to 100 results. |
 | [Background priority](plugins/rust-search/src/main.rs) | Under heavy load, the service lowers thread priority for index creation, updates, and saves. It restores the previous priority when each task finishes. |
@@ -72,7 +102,7 @@ The launcher writes to `%LOCALAPPDATA%\WinRust\resource-spikes.log`. Each entry 
 
 To disable logging, set the `WINRUST_NO_MONITOR` environment variable before starting the launcher.
 
-## Live search benchmarks
+## Earlier live search benchmarks
 
 These measurements cover the previous v0.8.3-based builds. They predate the v0.8.4 merge.
 

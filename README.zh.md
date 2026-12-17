@@ -1,3 +1,5 @@
+> [WinRust 8GB · 泰语搜索性能测试（英文）](README.md#thai-search-on-a-live-windows-drive)
+
 <p align="center"><img src="assets/logo.svg" alt="WinRust" width="160"></p>
 
 <h1 align="center">WinRust</h1>

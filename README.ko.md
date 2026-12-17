@@ -1,3 +1,5 @@
+> [WinRust 8GB · 태국어 검색 벤치마크(영어)](README.md#thai-search-on-a-live-windows-drive)
+
 <p align="center"><img src="assets/logo.svg" alt="WinRust" width="140"></p>
 
 <h1 align="center">WinRust</h1>
