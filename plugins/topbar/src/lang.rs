@@ -1,10 +1,39 @@
 //! topbar: lang (split out of main.rs; shares its items through `super::*`).
 use super::*;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InputTarget {
+    root: HWND,
+    focus: HWND,
+    tid: u32,
+    pid: u32,
+}
+
+#[derive(Clone, Copy)]
+struct Switch {
+    target: InputTarget,
+    before: HKL,
+    next: HKL,
+    due: u64,
+}
+
+impl Switch {
+    fn unchanged(self, target: InputTarget, current: HKL) -> bool {
+        self.target == target && current == self.before
+    }
+
+    fn retry(self, target: InputTarget, current: HKL, now: u64) -> bool {
+        now >= self.due && now - self.due < 500 && self.before != self.next && self.unchanged(target, current)
+    }
+}
+
+thread_local! {
+    static PENDING: Cell<Option<Switch>> = const { Cell::new(None) };
+    pub(super) static MODIFIERS: Cell<(bool, bool)> = const { Cell::new((false, false)) }; // Caps Lock, Shift
+}
 use std::sync::mpsc;
 use windows_sys::Win32::{System::{SystemServices::LANG_CHINESE, Threading::GetCurrentThreadId}, UI::Input::Ime::{IME_CMODE_NATIVE, ImmGetDefaultIMEWnd}};
 
-/// Next keyboard layout for the app window. Posted to its focused control (that is where Chrome, Office... look for it);
-/// timer 7 checks it took and otherwise presses Win+Space, the system switcher (games, terminals ignore the message).
 /// The installed keyboard layouts and the one the app in front uses.
 pub(crate) unsafe fn layouts() -> (Vec<HKL>, HKL) {
     let mut l: [HKL; 32] = [null_mut(); 32];
@@ -132,6 +161,7 @@ pub(crate) unsafe fn layout_names(k: HKL) -> (String, String) {
 
 /// The input language picker above the language button.
 pub(crate) unsafe fn lang_menu(bar: HWND) {
+    let origin = input_target(app_window());
     let (list, cur) = layouts();
     let mut items: Vec<fly::MItem> = list.iter().map(|&k| {
         let (name, short) = layout_names(k);
@@ -140,7 +170,12 @@ pub(crate) unsafe fn lang_menu(bar: HWND) {
     items.push(fly::MItem::new(t!("Параметры клавиатуры", "Keyboard settings", ja: "キーボード設定", pt: "Configurações do teclado", zh: "键盘设置", es: "Configuración del teclado", fr: "Paramètres du clavier")).sep());
     let head = (null_mut(), "\u{E775}", t!("Язык ввода", "Input language", ja: "入力言語", pt: "Idioma de entrada", zh: "输入语言", es: "Idioma de entrada", de: "Eingabesprache", fr: "Langue de saisie", tr: "Giriş dili", tw: "輸入語言").to_string(), t!("Win+Пробел — следующий", "Win+Space — next one", ja: "Win+Space — 次の言語", pt: "Win+Espaço — o próximo", zh: "Win+Space — 下一个", es: "Win+Espacio — el siguiente", de: "Win+Leertaste — nächste", fr: "Win+Espace — suivante", tr: "Win+Space - sonraki dil", tw: "Win+Space — 下一個").to_string());
     fly::menu(tip_cx(&bar_layout(bar), LANG), Some(head), items, move |i| match list.get(i) {
-        Some(&k) => set_lang(bar, k),
+        Some(&k) => {
+            cancel_switch(bar);
+            if let Some(target) = origin {
+                request_layout(bar, target, k);
+            }
+        }
         None if winrust_common::settings::explorer_shell() => open(&wide("ms-settings:keyboard-advanced")),
         // without Explorer the page needs the shell borrowed and could open a file window instead (#328): the classic
         // input languages dialog needs no shell
@@ -155,21 +190,30 @@ pub(crate) unsafe fn own_foreground() -> bool {
     pid == std::process::id()
 }
 
-/// The next layout (or the previous one with `back`, Win+Shift+Space) for the app in front.
-pub(crate) unsafe fn next_lang(bar: HWND, back: bool) {
-    let own = own_foreground(); // our Start in front: switch this thread (app_window() is the app behind it)
-    let (l, cur) = if own { (layouts().0, GetKeyboardLayout(0)) } else { layouts() };
-    if l.len() < 2 {
-        return; // one layout: nothing to switch to
-    }
-    let i = l.iter().position(|&k| k == cur);
+fn cycle(l: &[HKL], cur: HKL, back: bool) -> HKL {
     let n = l.len();
-    let next = l[match (i, back) { (Some(i), false) => (i + 1) % n, (Some(i), true) => (i + n - 1) % n, (None, _) => 0 }];
+    let i = l.iter().position(|&k| k == cur);
+    l[match (i, back) { (Some(i), false) => (i + 1) % n, (Some(i), true) => (i + n - 1) % n, (None, _) => 0 }]
+}
+
+pub(crate) unsafe fn next_lang(bar: HWND, back: bool, root: HWND) {
+    if root.is_null() || root != GetForegroundWindow() { return; }
+    let pending = cancel_switch(bar);
+    let own = own_foreground();
+    let origin = input_target(root);
+    let (l, _) = layouts();
+    if l.len() < 2 { return; }
     if own {
-        ActivateKeyboardLayout(next, 0);
-        refresh_lang();
-    } else {
-        set_lang(bar, next);
+        if root == GetForegroundWindow() {
+            ActivateKeyboardLayout(cycle(&l, GetKeyboardLayout(0), back), 0);
+            refresh_lang();
+        }
+    } else if let Some(target) = origin {
+        let current = GetKeyboardLayout(target.tid);
+        // A second press can arrive before the other thread processes the first message.
+        let cur = pending.filter(|p| p.unchanged(target, current) && GetTickCount64() <= p.due)
+            .map_or(current, |p| p.next);
+        request_layout(bar, target, cycle(&l, cur, back));
     }
 }
 
@@ -211,15 +255,60 @@ fn update_language_label(result: &(isize, isize, Option<String>)) -> bool {
     }
 }
 
-/// Asks the app in front to switch to layout `next` (the bar's own thread cannot change another app's language).
-pub(crate) unsafe fn set_lang(bar: HWND, next: HKL) {
-    let w = app_window();
-    let tid = GetWindowThreadProcessId(w, null_mut());
-    let cur = GetKeyboardLayout(tid);
-    let target = focused_window(tid, w);
-    PostMessageW(target, WM_INPUTLANGCHANGEREQUEST, 0, next as isize);
-    LANG_TRY.set((tid, cur as usize, next as usize));
-    SetTimer(bar, 7, 250, None);
+unsafe fn input_target(root: HWND) -> Option<InputTarget> {
+    if root.is_null() { return None; }
+    let thread = GetWindowThreadProcessId(root, null_mut());
+    if thread == 0 { return None; }
+    let focus = focused_window(thread, root);
+    if focus != root && GetAncestor(focus, GA_ROOT) != root { return None; }
+    let mut pid = 0;
+    let tid = GetWindowThreadProcessId(focus, &mut pid);
+    (tid != 0).then_some(InputTarget { root, focus, tid, pid })
+}
+
+unsafe fn cancel_switch(bar: HWND) -> Option<Switch> {
+    let previous = PENDING.take();
+    if previous.is_some() { KillTimer(bar, 7); }
+    previous
+}
+
+unsafe fn request_layout(bar: HWND, target: InputTarget, next: HKL) {
+    if input_target(app_window()) != Some(target) { return; }
+    let before = GetKeyboardLayout(target.tid);
+    // Post even when next == before: a previous change may still be queued.
+    if PostMessageW(target.focus, WM_INPUTLANGCHANGEREQUEST, 0, next as isize) != 0
+        && SetTimer(bar, 7, 250, None) != 0 {
+        PENDING.set(Some(Switch { target, before, next, due: GetTickCount64() + 250 }));
+    }
+}
+
+pub(super) unsafe fn retry_layout(bar: HWND) {
+    let Some(p) = PENDING.get() else { return; };
+    let now = GetTickCount64();
+    if now < p.due { return; } // a queued WM_TIMER from the cancelled request
+    cancel_switch(bar);
+    // Some controls defer to their top-level window. Never force focus or send global keys.
+    if let Some(target) = input_target(GetForegroundWindow())
+        && p.retry(target, GetKeyboardLayout(target.tid), now) {
+        PostMessageW(p.target.root, WM_INPUTLANGCHANGEREQUEST, 0, p.next as isize);
+    }
+    refresh_lang();
+}
+
+unsafe fn read_modifiers() {
+    let state = (GetKeyState(VK_CAPITAL as i32) & 1 != 0, GetAsyncKeyState(VK_SHIFT as i32) < 0);
+    if MODIFIERS.replace(state) != state {
+        let bar = BAR.load(Relaxed) as HWND;
+        if !bar.is_null() {
+            InvalidateRect(bar, null(), 0);
+            second::invalidate();
+        }
+    }
+}
+
+pub(super) unsafe fn language_foreground(bar: HWND, w: HWND) {
+    if PENDING.get().is_some_and(|p| p.target.root != w) { cancel_switch(bar); }
+    read_modifiers();
 }
 
 const IMC_GETCONVERSIONMODE: WPARAM = 1;
@@ -273,6 +362,11 @@ pub(crate) unsafe fn stop() {
 }
 
 pub(crate) unsafe fn refresh_lang() {
+    read_modifiers();
+    if let Some(p) = PENDING.get()
+        && (input_target(GetForegroundWindow()) != Some(p.target) || GetKeyboardLayout(p.target.tid) != p.before) {
+        cancel_switch(BAR.load(Relaxed) as HWND);
+    }
     if LANG_BUSY.swap(true, Relaxed) {
         return;
     }
@@ -296,6 +390,7 @@ pub(crate) unsafe fn lang_ready(bar: HWND) {
     }
     if update_language_label(&result) {
         InvalidateRect(bar, null(), 0);
+        second::invalidate();
     }
 }
 
@@ -357,4 +452,60 @@ fn language_label_keeps_only_its_source_on_timeout() {
     assert!(update_language_label(&(1, 43, Some("英".into()))));
     assert!(update_language_label(&(1, 42, None)));
     assert_eq!(LANG_LABEL.with_borrow(|shown| shown.clone()), "—");
+}
+
+#[cfg(test)]
+mod switch_tests {
+    use super::*;
+
+    fn pending() -> Switch {
+        Switch {
+            target: InputTarget { root: 1 as HWND, focus: 2 as HWND, tid: 3, pid: 4 },
+            before: 0x04090409 as HKL, next: 0x041e041e as HKL, due: 250,
+        }
+    }
+
+    #[test]
+    fn retry_is_bound_to_the_original_input_target() {
+        let p = pending();
+        let t = p.target;
+        assert!(p.retry(t, p.before, 250));
+        for other in [
+            InputTarget { root: 7 as HWND, ..t }, InputTarget { focus: 8 as HWND, ..t },
+            InputTarget { tid: 9, ..t }, InputTarget { pid: 10, ..t },
+        ] {
+            assert!(!p.retry(other, p.before, 250));
+        }
+    }
+
+    #[test]
+    fn obsolete_timers_and_changed_layouts_are_ignored() {
+        let p = pending();
+        assert!(!p.retry(p.target, p.before, 249));
+        assert!(!p.retry(p.target, p.before, 750));
+        assert!(!p.retry(p.target, p.next, 250));
+        assert!(!p.retry(p.target, 0x04110411 as HKL, 250));
+        assert!(!Switch { next: p.before, ..p }.retry(p.target, p.before, 250));
+    }
+
+    #[test]
+    fn rapid_forward_and_reverse_cycles() {
+        let p = pending();
+        let list = [p.before, p.next, 0x04110411 as HKL];
+        assert_eq!(cycle(&list, p.before, false), p.next);
+        assert_eq!(cycle(&list, p.next, true), p.before);
+        assert_eq!(cycle(&list, p.before, true), list[2]);
+        assert_eq!(cycle(&list[..2], p.next, false), p.before);
+    }
+
+    #[test]
+    fn only_caps_needs_extra_space() {
+        let saved = MODIFIERS.replace((false, false));
+        let width = lang_slot();
+        for (caps, shift) in [(false, true), (true, false), (true, true)] {
+            MODIFIERS.set((caps, shift));
+            assert_eq!(lang_slot(), width + if caps { 16 } else { 0 });
+        }
+        MODIFIERS.set(saved);
+    }
 }

@@ -24,6 +24,7 @@ for version,src in [('old',orig(rs+'main.rs')),('new',read(rs+'main.rs'))]:
         body=body.replace(sym,'pub(super) '+sym)
     code+=body
     if version=='new':
+        code+=part(read('common/src/search.rs'),'pub struct Exclude {','pub fn parse_excludes(')
         budget=read(rs+'budget.rs')
         code+='mod candidates {\n'+read(rs+'candidates.rs')+'\n}\n'
         code+='mod budget { use std::thread;\n'+part(budget,'fn pressure(', 'pub fn start(')+part(budget,'pub fn capacity()', 'pub fn workers(')+part(budget,'fn limit(', '/// Only for background')

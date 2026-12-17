@@ -89,7 +89,7 @@ fn main() {
             if k == 0 {
                 old::query(&a, 'C', &terms)
             } else {
-                new::query_with_limit(&b, 'C', &terms, policies[k].1)
+                new::query_with_limit(&b, 'C', &terms, policies[k].1, &[])
             }
         };
         let reference = run(0);

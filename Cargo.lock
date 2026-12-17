@@ -455,11 +455,12 @@ dependencies = [
 
 [[package]]
 name = "plugin-launcher"
-version = "0.8.3"
+version = "0.8.4"
 dependencies = [
  "ed25519-dalek",
  "embed-resource",
  "sha2",
+ "windows",
  "windows-sys",
  "winrust-common",
 ]

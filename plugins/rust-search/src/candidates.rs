@@ -32,7 +32,7 @@ impl Best {
     }
 }
 
-fn shard(idx: &Index, entries: &[Ent], offset: usize, terms: &[String]) -> Best {
+fn shard(idx: &Index, entries: &[Ent], offset: usize, terms: &[String], keep: &impl Fn(u32) -> bool) -> Best {
     let mut best = Best::default();
     let first = terms[0].as_bytes();
     // Lowercasing an ASCII name can never produce a non-ASCII query term.
@@ -60,6 +60,7 @@ fn shard(idx: &Index, entries: &[Ent], offset: usize, terms: &[String]) -> Best 
             }
             lower.as_bytes()
         };
+        if !keep((offset + i) as u32) { continue; }
         let prefix = bytes
             .get(..first.len())
             .is_some_and(|s| s.eq_ignore_ascii_case(first));
@@ -78,7 +79,7 @@ fn shard(idx: &Index, entries: &[Ent], offset: usize, terms: &[String]) -> Best 
     best
 }
 
-pub(super) fn scan(idx: &Index, terms: &[String], workers: usize) -> Best {
+pub(super) fn scan(idx: &Index, terms: &[String], workers: usize, keep: impl Fn(u32) -> bool + Sync) -> Best {
     if terms.is_empty() || idx.ents.is_empty() {
         return Best::default();
     }
@@ -97,13 +98,13 @@ pub(super) fn scan(idx: &Index, terms: &[String], workers: usize) -> Best {
                 idx.ents
                     .par_chunks(chunk)
                     .enumerate()
-                    .map(|(i, group)| shard(idx, group, i * chunk, terms))
+                    .map(|(i, group)| shard(idx, group, i * chunk, terms, &keep))
                     .reduce_with(Best::merge)
                     .unwrap_or_default()
             });
         }
     }
-    shard(idx, &idx.ents, 0, terms)
+    shard(idx, &idx.ents, 0, terms, &keep)
 }
 
 #[cfg(test)]
@@ -125,7 +126,7 @@ mod tests {
         }
         expected.sort_unstable();
         for w in 1..=4 {
-            let result = scan(&idx, &["report".into()], w);
+            let result = scan(&idx, &["report".into()], w, |_| true);
             assert_eq!(result.total, expected.len());
             assert_eq!(result.hits.into_sorted_vec(), expected[..K]);
         }
@@ -134,10 +135,10 @@ mod tests {
     #[test]
     fn unicode_and_empty_queries() {
         let mut idx = Index::new();
-        assert_eq!(scan(&idx, &["a".into()], 4).total, 0);
+        assert_eq!(scan(&idx, &["a".into()], 4, |_| true).total, 0);
         idx.insert(1, 0, "ไทยÜ.X");
         idx.insert(2, 0, "ไทยY");
-        assert_eq!(scan(&idx, &[], 1).total, 0);
-        assert_eq!(scan(&idx, &["ไทย".into(), "ü".into()], 2).total, 1);
+        assert_eq!(scan(&idx, &[], 1, |_| true).total, 0);
+        assert_eq!(scan(&idx, &["ไทย".into(), "ü".into()], 2, |_| true).total, 1);
     }
 }

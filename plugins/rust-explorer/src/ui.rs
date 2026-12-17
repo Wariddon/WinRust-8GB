@@ -152,7 +152,7 @@ pub fn dark_mode() {
     unsafe {
         let m = LoadLibraryW(w("uxtheme.dll").as_ptr());
         if m.is_null() { return; }
-        if let Some(f) = GetProcAddress(m, 135usize as *const u8) { std::mem::transmute::<_, extern "system" fn(i32) -> i32>(f)(2); } // SetPreferredAppMode(ForceDark)
+        if let Some(f) = GetProcAddress(m, 135usize as *const u8) { std::mem::transmute::<_, extern "system" fn(i32) -> i32>(f)(if winrust_common::style::style().light() { 3 } else { 2 }); } // SetPreferredAppMode: ForceLight on the light style, else ForceDark (#547)
         if let Some(f) = GetProcAddress(m, 136usize as *const u8) { std::mem::transmute::<_, extern "system" fn()>(f)(); } // FlushMenuThemes
     }
 }
@@ -167,6 +167,8 @@ pub unsafe fn restyle(h: HWND) {
         }
         1
     }
+    let old_brush = BRUSH.replace(0);
+    if old_brush != 0 { DeleteObject(old_brush as HGDIOBJ); }
     let (a, b) = FONTS.replace((0, 0)); // keep old fonts alive until the controls switch to their replacements
     let (list, edit) = ST.with_borrow(|s| (s.list, s.edit));
     if list.is_null() { EnumChildWindows(h, Some(each), 0); } // Recycle Bin owns its controls
@@ -175,6 +177,7 @@ pub unsafe fn restyle(h: HWND) {
         DeleteObject(f as HGDIOBJ);
     }
     dark_title(h);
+    dark_mode();
     // the window class was registered with the old background brush (shows while a pane resizes)
     let old = SetClassLongPtrW(h, GCLP_HBRBACKGROUND, CreateSolidBrush(pal().bg) as isize);
     DeleteObject(old as HGDIOBJ);
@@ -194,9 +197,10 @@ pub fn style_browser_list(list: HWND, edit: HWND) {
 
 fn style_list_with_font(list: HWND, body: isize) {
     unsafe {
-        SetWindowTheme(list, w("DarkMode_Explorer").as_ptr(), ptr::null());
+        let light = winrust_common::style::style().light(); // the dark scrollbar theme on a light list was #547
+        SetWindowTheme(list, w(if light { "Explorer" } else { "DarkMode_Explorer" }).as_ptr(), ptr::null());
         let hdr = SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND;
-        SetWindowTheme(hdr, w("DarkMode_ItemsView").as_ptr(), ptr::null());
+        SetWindowTheme(hdr, w(if light { "ItemsView" } else { "DarkMode_ItemsView" }).as_ptr(), ptr::null());
         for (m, c) in [(LVM_SETBKCOLOR, listbg()), (LVM_SETTEXTBKCOLOR, listbg()), (LVM_SETTEXTCOLOR, pal().text)] { SendMessageW(list, m, 0, c as isize); }
         SendMessageW(list, WM_SETFONT, body as usize, 1);
         row_height(list, SendMessageW(list, LVM_GETVIEW, 0, 0) == LV_VIEW_DETAILS as isize);
@@ -219,6 +223,60 @@ pub fn row_height(list: HWND, on: bool) {
 thread_local! {
     static ROWHOT: Cell<isize> = const { Cell::new(-1) }; // list row under the pointer
     static FONTS: Cell<(isize, isize)> = const { Cell::new((0, 0)) }; // (name, details) fonts of the list rows
+    static EDIT_ROW: Cell<isize> = const { Cell::new(-1) }; // row currently being renamed inline
+    static EDIT_RECT: Cell<RECT> = const { Cell::new(RECT { left: 0, top: 0, right: 0, bottom: 0 }) }; // clamped rect for the rename EDIT control
+}
+
+/// UTF-16 code-unit length of the stem to pre-select on rename (keeps file extensions unselected).
+pub(crate) fn stem_utf16_len(name: &str, is_dir: bool) -> usize {
+    if is_dir { return name.encode_utf16().count(); }
+    match name.rfind('.') {
+        Some(dot) if dot > 0 => name[..dot].encode_utf16().count(),
+        _ => name.encode_utf16().count(),
+    }
+}
+
+/// Aligns and styles the native SysListView32 rename EDIT control to match list_draw's custom row layout.
+pub unsafe fn begin_rename(list: HWND, edit: HWND, item: usize, is_dir: bool, name: &str) {
+    PostMessageW(edit, EM_SETSEL, 0, stem_utf16_len(name, is_dir) as isize);
+    let (drives, thumbs) = ST.with(|c| c.try_borrow().map_or((false, true), |s| (this_pc(&s.dir) && !searching(), s.thumbs)));
+    if thumbs && !drives { return; }
+    let mut r = RECT { left: LVIR_BOUNDS as i32, ..std::mem::zeroed() };
+    if SendMessageW(list, LVM_GETITEMRECT, item, &mut r as *mut _ as isize) == 0 { return; }
+    let cw0 = SendMessageW(list, LVM_GETCOLUMNWIDTH, 0, 0) as i32;
+    let himl = SendMessageW(list, LVM_GETIMAGELIST, LVSIL_SMALL as usize, 0);
+    let (mut iw, mut ih) = (0, 0);
+    ImageList_GetIconSize(himl as _, &mut iw, &mut ih);
+    let left = r.left + sc(16) + iw + sc(12);
+    let right = (r.left + cw0 - sc(12)).max(left + sc(48));
+    let eh = sc(20).min((r.bottom - r.top - sc(8)).max(sc(16)));
+    let top = (r.top + r.bottom - eh) / 2;
+    let er = rc(left, top, right, top + eh);
+    EDIT_ROW.set(item as isize);
+    EDIT_RECT.set(er);
+    SendMessageW(edit, WM_SETFONT, list_fonts().0 as usize, 1);
+    let style = GetWindowLongPtrW(edit, GWL_STYLE);
+    SetWindowLongPtrW(edit, GWL_STYLE, style & !(WS_BORDER as isize));
+    SetWindowPos(edit, ptr::null_mut(), er.left, er.top, er.right - er.left, er.bottom - er.top, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    redraw_row(list, item as isize);
+}
+
+/// Prevents SysListView32 from shrinking or shifting the rename EDIT control while typing.
+pub unsafe fn clamp_rename_pos(lp: LPARAM) {
+    if EDIT_ROW.get() < 0 { return; }
+    let wp = &mut *(lp as *mut WINDOWPOS);
+    if (wp.flags & SWP_HIDEWINDOW) != 0 { return; }
+    let r = EDIT_RECT.get();
+    wp.x = r.left;
+    wp.y = r.top;
+    wp.cx = r.right - r.left;
+    wp.cy = r.bottom - r.top;
+}
+
+/// Clears inline rename state and repaints the row when editing ends or cancels.
+pub unsafe fn end_rename(list: HWND) {
+    let prev = EDIT_ROW.replace(-1);
+    if prev >= 0 { redraw_row(list, prev); }
 }
 
 fn list_fonts() -> (isize, isize) {
@@ -341,7 +399,15 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
             let p = Path::new(&name);
             let hit_of_search = p.is_absolute(); // search hits are absolute paths: show the name, and where it lies in the type column
             let shown = if drives { drive_text(&name, 0) } else if hit_of_search { p.file_name().map_or(name.clone(), |n| n.to_string_lossy().into_owned()) } else { name.clone() };
-            text(dc, &shown, rc(x[0] + sc(16) + iw + sc(12), r.top, x[1] - sc(8), r.bottom), pal().text, DT_LEFT);
+            if EDIT_ROW.get() == i as isize {
+                let er = EDIT_RECT.get();
+                let frame = rc(er.left - sc(5), er.top - sc(3), er.right + sc(5), er.bottom + sc(3));
+                fill(dc, frame, pal().line, sc(5));
+                fill(dc, rc(frame.left + 1, frame.top + 1, frame.right - 1, frame.bottom - 1), self::pill(), sc(4));
+                fill(dc, rc(frame.left + 1, frame.bottom - sc(2), frame.right - 1, frame.bottom), pal().accent, sc(2));
+            } else {
+                text(dc, &shown, rc(x[0] + sc(16) + iw + sc(12), r.top, x[1] - sc(8), r.bottom), pal().text, DT_LEFT);
+            }
             SelectObject(dc, f_det as HFONT);
             let dim = if sel { mix(pal().dim, pal().text, 0.45) } else { pal().dim };
             let details = if drives { drive_text(&name, 1) } else { friendly_date(time) };
@@ -397,6 +463,13 @@ unsafe fn redraw_row(list: HWND, i: isize) {
 /// Column header, drawn by hand: bar colour, white / dim title, a sort arrow on the sorted column. The header reports its
 /// custom draw to its parent, the list, so the hook sits on the list.
 unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
+    if m == WM_CTLCOLOREDIT {
+        let dc = wp as HDC;
+        SetTextColor(dc, pal().text);
+        SetBkColor(dc, pill());
+        if BRUSH.get() == 0 { BRUSH.set(CreateSolidBrush(pill()) as isize); }
+        return BRUSH.get();
+    }
     if m == WM_MOUSEMOVE {
         // hover row for list_draw
         let mut ht: LVHITTESTINFO = std::mem::zeroed();
@@ -1114,7 +1187,7 @@ unsafe fn paint_nav(hwnd: HWND) {
                 fill(dc, rc(bar.left, bar.top, bar.left + fw.max(sc(4)), bar.bottom), if used > 0.9 { winrust_common::style::BAD } else { pal().accent }, sc(4));
                 SelectObject(dc, f_small);
                 let gb = |b: u64| b as f64 / 1_073_741_824.0;
-                text(dc, &format!("{:.0} GB free of {:.0} GB", gb(free), gb(total)), rc(bar.left, bar.bottom + sc(1), r.right - sc(8), y + hgt - sc(2)), pal().dim, DT_LEFT);
+                text(dc, &tf!("Свободно {} ГБ из {} ГБ", "{} GB free of {} GB", ja: "空き {} GB / {} GB", pt: "{} GB livres de {} GB", zh: "可用 {} GB，共 {} GB", es: "{} GB libres de {} GB", de: "{} GB frei von {} GB", fr: "{} Go libres sur {} Go", tr: "{} GB boş / {} GB", tw: "可用 {} GB，共 {} GB", format!("{:.0}", gb(free)), format!("{:.0}", gb(total))), rc(bar.left, bar.bottom + sc(1), r.right - sc(8), y + hgt - sc(2)), pal().dim, DT_LEFT);
             }
             y += hgt;
         }
@@ -1173,5 +1246,20 @@ mod nav_tests {
         assert_eq!(nav_clamp(0, 50, 900, 400), 50);
         assert_eq!(nav_clamp(480, 50, 900, 400), 500);
         assert_eq!(nav_clamp(500, 0, 300, 400), 0); // everything fits
+    }
+}
+
+#[cfg(test)]
+mod rename_tests {
+    use super::stem_utf16_len;
+
+    #[test]
+    fn selects_stem_for_files_and_full_name_for_dirs_and_dotfiles() {
+        assert_eq!(stem_utf16_len("WORD1.exe", false), 5);
+        assert_eq!(stem_utf16_len("archive.tar.gz", false), 11);
+        assert_eq!(stem_utf16_len(".gitignore", false), 10);
+        assert_eq!(stem_utf16_len("README", false), 6);
+        assert_eq!(stem_utf16_len("v0.8.3", true), 6);
+        assert_eq!(stem_utf16_len("新建文档.txt", false), 4);
     }
 }
