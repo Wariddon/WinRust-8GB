@@ -17,6 +17,9 @@ use std::{
 mod common;
 mod budget;
 mod candidates;
+mod mapped;
+#[cfg(test)]
+mod index_ab;
 mod load;
 use common::*;
 use winrust_common::search::{Exclude, REQUEST_MAX, ask_excluding, excludes, parse_excludes};
@@ -43,6 +46,9 @@ const _: () = assert!(size_of::<Ent>() == 10);
 #[derive(Default)]
 struct Index {
     ents: Vec<Ent>,
+    // Snapshot names are immutable. All journal changes append to the owned tail.
+    prefix: Option<Box<dyn AsRef<[u8]> + Send + Sync>>,
+    split: usize,
     arena: Vec<u8>,
     // Derived in memory only. Old snapshots remain valid in both directions.
     bigrams: Vec<u32>,
@@ -87,6 +93,12 @@ impl Index {
         if rec >= MAX_REC || name.len() > u16::MAX as usize {
             return;
         }
+        if self.split + self.arena.len() + name.len() > u32::MAX as usize {
+            self.compact();
+            if self.arena.len() + name.len() > u32::MAX as usize {
+                return;
+            }
+        }
         if rec >= self.ents.len() {
             // grow in fixed chunks: after shrink() a doubling Vec would double the whole index
             if rec >= self.ents.capacity() {
@@ -106,12 +118,12 @@ impl Index {
         if self.arena.capacity() - self.arena.len() < name.len() {
             self.arena.reserve_exact(1 << 20);
         }
-        let off = self.arena.len() as u32;
+        let off = (self.split + self.arena.len()) as u32;
         self.arena.extend_from_slice(name.as_bytes());
         self.bigrams[rec] = bigram_mask(name);
         self.ents[rec] = Ent { parent: (parent & REC_MASK) as u32, off, len: name.len() as u16 };
         // a dead name is kept until it is an eighth of the arena (was a third: ~4 MB held for nothing on a busy disk)
-        if self.garbage > (2 << 20) && self.garbage * 8 > self.arena.len() {
+        if self.garbage > (2 << 20) && self.garbage * 8 > self.split + self.arena.len() {
             self.compact();
         }
     }
@@ -127,9 +139,25 @@ impl Index {
         }
     }
 
+    fn base(&self) -> &[u8] {
+        self.prefix.as_deref().map_or(&[], AsRef::as_ref)
+    }
+
     fn name(&self, e: &Ent) -> &str {
-        // SAFETY: the arena only ever receives bytes of a &str, and (off, len) always span one whole name.
-        unsafe { std::str::from_utf8_unchecked(&self.arena[e.off as usize..e.off as usize + e.len as usize]) }
+        self.name_with_base(self.base(), e)
+    }
+
+    #[inline]
+    fn name_with_base<'a>(&'a self, base: &'a [u8], e: &Ent) -> &'a str {
+        let start = e.off as usize;
+        let len = e.len as usize;
+        let bytes = if start < self.split {
+            &base[start..start + len]
+        } else {
+            &self.arena[start - self.split..start - self.split + len]
+        };
+        // SAFETY: validated on load, never split across buffers, inserts come from &str.
+        unsafe { std::str::from_utf8_unchecked(bytes) }
     }
 
     /// (parent record, name) of a live record.
@@ -138,13 +166,17 @@ impl Index {
     }
 
     fn compact(&mut self) {
-        let mut arena = Vec::with_capacity(self.arena.len() - self.garbage);
+        let base = self.prefix.as_deref().map_or(&[][..], AsRef::as_ref);
+        let mut arena = Vec::with_capacity((self.split + self.arena.len()).saturating_sub(self.garbage));
         for e in self.ents.iter_mut().filter(|e| e.len > 0) {
             let s = e.off as usize;
             let off = arena.len() as u32;
-            arena.extend_from_slice(&self.arena[s..s + e.len as usize]);
+            let (src, pos) = if s < self.split { (base, s) } else { (self.arena.as_slice(), s - self.split) };
+            arena.extend_from_slice(&src[pos..pos + e.len as usize]);
             e.off = off;
         }
+        self.prefix = None;
+        self.split = 0;
         self.arena = arena;
         self.garbage = 0;
     }
@@ -153,7 +185,7 @@ impl Index {
     /// snapshot is consistent with, so a later run can replay only what changed since.
     fn write_to(&self, w: &mut impl Write, jid: u64, usn: i64) -> io::Result<()> {
         w.write_all(MAGIC)?;
-        for v in [jid, usn as u64, self.ents.len() as u64, self.arena.len() as u64, self.live as u64] {
+        for v in [jid, usn as u64, self.ents.len() as u64, (self.split + self.arena.len()) as u64, self.live as u64] {
             w.write_all(&v.to_le_bytes())?;
         }
         for e in &self.ents {
@@ -162,22 +194,29 @@ impl Index {
             w.write_all(&e.len.to_le_bytes())?;
             w.write_all(&[0, 0])?;
         }
+        w.write_all(self.base())?;
         w.write_all(&self.arena)
     }
 
     /// Inverse of write_to. None for anything that is not a fully consistent snapshot: the arena is read
     /// back through `from_utf8_unchecked`, so every live name is re-validated here.
     fn read_from(b: &[u8]) -> Option<(Index, u64, i64)> {
+        let (mut idx, jid, usn, names) = Self::decode(b)?;
+        idx.arena = names.to_vec();
+        Some((idx, jid, usn))
+    }
+
+    fn decode(b: &[u8]) -> Option<(Index, u64, i64, &[u8])> {
         const HEADER: usize = 8 + 5 * 8;
         if b.len() < HEADER || &b[..8] != MAGIC {
             return None;
         }
         let num = |i: usize| u64::from_le_bytes(b[8 + i * 8..16 + i * 8].try_into().unwrap());
         let (jid, usn, n_ents, arena_len, live) = (num(0), num(1) as i64, num(2) as usize, num(3) as usize, num(4) as usize);
-        if n_ents > MAX_REC || b.len() != HEADER + n_ents * 12 + arena_len {
+        if n_ents > MAX_REC || arena_len > u32::MAX as usize || b.len() != HEADER + n_ents * 12 + arena_len {
             return None;
         }
-        let arena = b[HEADER + n_ents * 12..].to_vec();
+        let arena = &b[HEADER + n_ents * 12..];
         let (mut ents, mut seen, mut used) = (Vec::with_capacity(n_ents), 0usize, 0usize);
         let mut bigrams = vec![0; n_ents];
         for c in b[HEADER..HEADER + n_ents * 12].as_chunks::<12>().0 {
@@ -190,7 +229,10 @@ impl Index {
             }
             ents.push(e);
         }
-        (seen == live).then(|| (Index { ents, arena, bigrams, live, garbage: arena_len.saturating_sub(used) }, jid, usn))
+        if seen != live || used > arena_len {
+            return None;
+        }
+        Some((Index { ents, bigrams, live, garbage: arena_len - used, ..Index::default() }, jid, usn, arena))
     }
 
     /// Drop the slack left by growth; call once after the initial scan.
@@ -387,7 +429,7 @@ fn index_path(drive: char) -> Option<PathBuf> {
 
 /// The saved index and the journal position to resume from, if it still fits this volume's journal.
 fn load_saved(drive: char, j: &USN_JOURNAL_DATA_V0) -> Option<(Index, i64)> {
-    let (idx, jid, usn) = Index::read_from(&fs::read(index_path(drive)?).ok()?)?;
+    let (idx, jid, usn) = mapped::load(&index_path(drive)?)?;
     (jid == j.UsnJournalID && usn >= j.FirstUsn && usn <= j.NextUsn).then_some((idx, usn))
 }
 
@@ -403,7 +445,8 @@ fn save(drive: char, sh: &Mutex<Shared>) {
         let mut w = BufWriter::new(File::create(&tmp)?);
         g.idx.write_to(&mut w, g.jid, g.usn)?;
         w.flush()?;
-        fs::rename(&tmp, &path)
+        drop(w);
+        mapped::publish(&mut g.idx, &tmp, &path)
     });
     match r {
         Ok(()) => g.dirty = false,
@@ -546,12 +589,19 @@ fn serve(drive: char, allow: Option<String>) -> Result<(), String> {
     let sh = idx.clone();
     thread::spawn(move || maintain(drive, sh));
     let sh = idx.clone();
-    thread::spawn(move || loop {
-        {
-            let _priority = budget::background();
+    thread::spawn(move || {
+        use winrust_common::resources;
+        resources::worker(true);
+        // Keep USN replay and foreground queries live. Defer only optional disk snapshots.
+        thread::sleep(Duration::from_secs(15));
+        loop {
+            if resources::level() >= resources::CRITICAL || resources::hot() {
+                thread::sleep(Duration::from_secs(30));
+                continue;
+            }
             save(drive, &sh);
+            thread::sleep(SAVE_EVERY);
         }
-        thread::sleep(SAVE_EVERY);
     });
 
     let name: Vec<u16> = pipe_name(drive).encode_utf16().chain([0]).collect();

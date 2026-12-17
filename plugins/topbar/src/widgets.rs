@@ -8,6 +8,11 @@
 //! the value was repainted (#466).
 use super::*;
 use std::sync::Mutex;
+use winrust_common::resources;
+thread_local! {
+    static POLICY: RefCell<resources::Policy> = RefCell::new(resources::Policy::default());
+}
+
 
 static TEXTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static STAMP: Mutex<Option<std::time::SystemTime>> = Mutex::new(None);
@@ -105,27 +110,28 @@ unsafe fn paint_meter(dc: HDC, left: i32, mid: i32, w: i32) {
 
 fn own() -> (Vec<String>, bool) {
     let mut changed = false;
-    use windows_sys::Win32::System::{SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX}, Threading::GetSystemTimes};
+    use windows_sys::Win32::System::Threading::GetSystemTimes;
     let mut v = Vec::new();
-    if crate::opt(Opt::CpuWidget) != 0 {
+    let cpu;
+    {
         let mut t: [FILETIME; 3] = unsafe { zeroed() };
         let [idle, kernel, user] = &mut t;
         unsafe { GetSystemTimes(idle, kernel, user) };
         let n = |f: &FILETIME| (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64;
         let now = (n(&t[0]), n(&t[1]) + n(&t[2])); // kernel time includes the idle time
         let was = std::mem::replace(&mut *TIMES.lock().unwrap(), now);
-        let pct = busy(was, now) as u8;
+        let pct = if was.1 == 0 { 0 } else { busy(was, now) as u8 };
+        cpu = pct;
         if crate::opt(Opt::CpuWidget) == 2 {
             changed = record(&mut LOAD.lock().unwrap(), pct);
-        } else {
+        } else if crate::opt(Opt::CpuWidget) != 0 {
             v.push(format!("CPU {pct}%"));
         }
     }
+    let (ram, _) = resources::memory();
+    POLICY.with_borrow_mut(|p| p.update(cpu as u32, ram));
     if crate::opt(Opt::MemWidget) != 0 {
-        let mut m: MEMORYSTATUSEX = unsafe { zeroed() };
-        m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
-        unsafe { GlobalMemoryStatusEx(&mut m) };
-        v.push(format!("RAM {}%", m.dwMemoryLoad));
+        v.push(format!("RAM {ram}%"));
     }
     if crate::opt(Opt::NetWidget) != 0 {
         v.push(net_text());
@@ -141,9 +147,10 @@ fn texts() -> Vec<String> {
 
 /// Once a second: true when a widget's text changed.
 pub(crate) fn poll() -> bool {
+    let previous = resources::level();
     let (new, meter_changed) = own();
     let changed = std::mem::replace(&mut *OWN.lock().unwrap(), new.clone()) != new;
-    poll_mods() | changed | meter_changed
+    poll_mods() | changed | meter_changed | (previous != resources::level())
 }
 
 /// Reads the file again when it changed; true when the texts did.
@@ -233,7 +240,9 @@ pub(crate) unsafe fn paint(dc: HDC, x0: i32, top: i32, bot: i32) {
     let (pt, pb) = (top + sc(4), bot - sc(4));
     for (i, s) in t.iter().enumerate() {
         let w = ws.get(i).copied().unwrap_or(0);
-        fill(dc, RECT { left: x, top: pt, right: x + w, bottom: pb }, mix(pal().bg, pal().hover, 0.8), sc(8));
+        let warn = s.starts_with("RAM ") && resources::level() == resources::CRITICAL;
+        let bg = if warn { mix(pal().bg, 0x003c45ff, 0.55) } else { mix(pal().bg, pal().hover, 0.8) };
+        fill(dc, RECT { left: x, top: pt, right: x + w, bottom: pb }, bg, sc(8));
         SelectObject(dc, f_small);
         text(dc, s, RECT { left: x, top: pt, right: x + w, bottom: pb }, pal().text, DT_CENTER);
         x += w + sc(GAP);
@@ -286,4 +295,87 @@ mod tests {
         assert_eq!(super::sample("CPU 100%"), "CPU 100%");
         assert_eq!(super::sample("12:30"), "12:30"); // a mod's own text is taken as it is
     }
+}
+
+// Respect the exact latched text slots. A mod or network widget is not a RAM button.
+pub(super) fn hit(offset: i32) -> i32 {
+    let meter = meter_width();
+    if offset < meter { return CPU_METER; }
+    let x = meter + sc(GAP);
+    let own = OWN.lock().unwrap();
+    let widths = SLOTS.lock().unwrap();
+    hit_slot(offset, x, sc(GAP), &own, &widths.1)
+}
+
+fn hit_slot(offset: i32, mut x: i32, gap: i32, own: &[String], widths: &[i32]) -> i32 {
+    for (text, width) in own.iter().zip(widths) {
+        if (x..x+width).contains(&offset) && (text.starts_with("CPU ") || text.starts_with("RAM ")) {
+            return RESOURCES;
+        }
+        x += width + gap;
+    }
+    NONE
+}
+
+pub(super) fn summary() -> String {
+    let (_, available) = resources::memory();
+    format!("{} · {} MiB free{}", resources::name(), available, if resources::hot() { " · Cooling" } else { "" })
+}
+
+// Sample on demand, not during the one-second status poll. Never read titles or command lines.
+fn largest_apps() -> Vec<(String, usize)> {
+    use windows_sys::Win32::System::{
+        ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX2},
+        Threading::PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    let mut groups = std::collections::HashMap::<String,usize>::new();
+    for (pid, name) in winrust_common::proc::list() {
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() { continue; }
+            let mut mem = PROCESS_MEMORY_COUNTERS_EX2::default();
+            let size = size_of_val(&mem) as u32;
+            let ok = K32GetProcessMemoryInfo(h, (&raw mut mem).cast(), size);
+            CloseHandle(h);
+            if ok != 0 && mem.PrivateWorkingSetSize > 0 {
+                *groups.entry(name.to_lowercase()).or_default() += mem.PrivateWorkingSetSize;
+            }
+        }
+    }
+    let mut rows: Vec<_> = groups.into_iter().collect();
+    rows.sort_unstable_by_key(|(_, bytes)| std::cmp::Reverse(*bytes));
+    rows.truncate(6);
+    rows
+}
+
+pub(super) unsafe fn resource_menu(cx: i32) {
+    let mut rows: Vec<_> = largest_apps().into_iter().map(|(name, bytes)| {
+        fly::MItem::new(name.trim_end_matches(".exe")).hint(format!("{} MiB", bytes >> 20))
+    }).collect();
+    if rows.is_empty() { rows.push(fly::MItem::new("No memory data")); }
+    let more = rows.len();
+    rows.push(fly::MItem::new("Task Manager").sep());
+    let head = (null_mut(), "\u{E950}", "Private RAM".into(), summary());
+    fly::menu(cx, Some(head), rows, move |i| {
+        if i == more {
+            open(&wide(&format!(r"{}\System32\taskmgr.exe", std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()))));
+        }
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn live_private_ram_rows_are_sorted() {
+    let rows = largest_apps();
+    assert!(!rows.is_empty() && rows.len() <= 6);
+    assert!(rows.windows(2).all(|p| p[0].1 >= p[1].1));
+}
+
+#[cfg(test)]
+#[test]
+fn only_resource_slots_open_the_monitor() {
+    let texts = ["CPU 15%", "RAM 92%", "↓10K ↑1K"].map(String::from);
+    let at = |x| hit_slot(x, 4, 4, &texts, &[80, 82, 90]);
+    for x in [4, 83, 88, 169] { assert_eq!(at(x), RESOURCES); }
+    for x in [0, 84, 87, 170, 180, 270] { assert_eq!(at(x), NONE); }
 }

@@ -16,6 +16,9 @@ use windows_sys::Win32::{
     },
 };
 
+#[path = "growth.rs"]
+mod growth;
+
 const MAX_LOG: u64 = 256 * 1024;
 const COOLDOWN: Duration = Duration::from_secs(60);
 const INTERVAL: Duration = Duration::from_secs(1);
@@ -116,12 +119,11 @@ fn append(path: &Path, line: &str) -> io::Result<()> {
     )
 }
 
-fn record(path: &Path, cpu: u32, ram: u32) -> io::Result<()> {
+fn record(path: &Path, cpu: u32, ram: u32, first: Snapshot) -> io::Result<()> {
     let unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let first = snapshot();
     let t = Instant::now();
     thread::sleep(INTERVAL);
     let second = snapshot();
@@ -134,7 +136,8 @@ fn record(path: &Path, cpu: u32, ram: u32) -> io::Result<()> {
     append(path, &format!("unix={unix} cpu={cpu}% ram={ram}% {top}"))
 }
 
-pub fn start() {
+pub const TRIM: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 61;
+pub fn start(main: isize) {
     if std::env::var_os("WINRUST_NO_MONITOR").is_some() {
         return;
     }
@@ -147,14 +150,32 @@ pub fn start() {
     let _ = thread::Builder::new()
         .name("rs-monitor".into())
         .spawn(move || {
+            winrust_common::resources::worker(true);
+            let mut trends = growth::Trends::default();
             let mut gate = Gate::default();
             let mut sampler = Sampler::default();
-            sampler.sample();
+            let mut policy = winrust_common::resources::Policy::default();
+            policy.update(0, sampler.sample().1);
             loop {
                 thread::sleep(INTERVAL);
                 let (cpu, ram) = sampler.sample();
-                if gate.trigger(Instant::now(), cpu, ram) {
-                    let _ = record(&path, cpu, ram);
+                let before = winrust_common::resources::level();
+                policy.update(cpu, ram);
+                if winrust_common::resources::level() > before {
+                    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(main as _, TRIM, 0, 0); }
+                }
+                let now = Instant::now();
+                let spike = gate.trigger(now, cpu, ram);
+                if spike || trends.due(now) {
+                    let first = snapshot();
+                    trends.observe(now, &first, |pid, name, from, to| {
+                        let unix = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+                        let line = format!("unix={unix} sustained_growth pid={pid} exe={name:?} private_mib={}..{}", from >> 20, to >> 20);
+                        let _ = append(&path, &line);
+                    });
+                    if spike {
+                        let _ = record(&path, cpu, ram, first);
+                    }
                 }
             }
         });
@@ -216,7 +237,7 @@ mod tests {
                 .as_nanos()
         ));
         fs::File::create_new(&p).unwrap().set_len(MAX_LOG).unwrap();
-        record(&p, 95, 60).unwrap(); // synthetic trigger, real local process samples
+        record(&p, 95, 60, snapshot()).unwrap(); // synthetic trigger, real local process samples
         let line = fs::read_to_string(&p).unwrap();
         assert!(line.contains("cpu=95% ram=60%") && line.contains("MiB"));
         assert_eq!(

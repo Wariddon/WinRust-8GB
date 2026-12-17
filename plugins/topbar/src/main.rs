@@ -163,6 +163,7 @@ const GEAR_X: (i32, i32) = (6, 36); // its left edge and width, before scaling (
 const POW_R: i32 = -15; // Restart button next to the clock (#173)
 const POW_S: i32 = -16; // Shut down button
 const CPU_METER: i32 = -18;
+const RESOURCES: i32 = -19;
 const KEYB: i32 = -17; // touch keyboard button, in the same pill (#195)
 // The right group: the language label, then one pill with the wifi, the volume and (on a laptop) the battery with its
 // percentage. layout() adds these up and paint() draws them at the same offsets, so the group is as wide as it draws.
@@ -533,6 +534,7 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
             }
         }
         // left: the language picker; right: straight to the next one (Win+Space is explorer's, gone under rs-shell)
+        CPU_METER | RESOURCES if left => widgets::resource_menu(tip_cx(&bar_layout(BAR.load(Relaxed) as HWND), h)),
         LANG if left => lang_menu(BAR.load(Relaxed) as HWND),
         LANG => next_lang(BAR.load(Relaxed) as HWND, false, GetForegroundWindow()),
         WIFI_I => fly::toggle_click(if left { fly::Kind::Quick } else { fly::Kind::Wifi }), // right click: the network list
@@ -670,6 +672,7 @@ unsafe fn tip_cx(l: &Layout, h: i32) -> i32 {
         CLOCK => (l.clock.0 + l.clock.1) / 2,
         SHOWDESK => l.clock.1 + sc(3),
         POW_R | POW_S | KEYB => l.power.0 + power_keys().iter().position(|&k| k == h).unwrap_or(0) as i32 * sc(32) + sc(16),
+        RESOURCES => (l.wid.0 + l.wid.1) / 2,
         CPU_METER => l.wid.0 + widgets::meter_width() / 2,
         LANG => l.sys.0 + sc(lang_slot()) / 2,
         WIFI_I => l.sys.0 + sc(lang_slot()) + sc(SYS_WIFI) / 2,
@@ -811,7 +814,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             hide_taskbar_if_shown();
             if work_area_drifted() && may_fix_drift() { fix_work_area_drift(hwnd); }
             refresh_status();
-            if widgets::poll() {
+            let changed = widgets::poll();
+            fly::trim_idle();
+            if changed {
                 if HOT.get() == CPU_METER && IsWindowVisible(TIPWND.get()) != 0 {
                     show_tip(widgets::cpu_tip(), tip_cx(&bar_layout(hwnd), CPU_METER));
                 }
@@ -1035,7 +1040,12 @@ fn main() {
         SHOWN.set(std::fs::read_to_string(appdata_file("topbar-tray.txt")).ok().map(|s| s.lines().map(str::to_string).collect()).or_else(windows_promoted));
         load_pins();
         fly::init(GetModuleHandleW(null()));
-        thread::spawn(fly::load_apps);
+        // Let the interactive bar and launcher start first. Opening Start still loads immediately.
+        thread::spawn(|| {
+            use winrust_common::resources;
+            thread::sleep(std::time::Duration::from_millis(resources::startup_ms(resources::band(resources::memory().0)) as u64 + 1500));
+            fly::prepare_apps();
+        });
         thread::spawn(winrust_common::eco::auto_loop); // efficiency mode for background CPU hogs while the Game profile is on
         thread::spawn(winrust_common::mem::auto_loop); // standby purge when memory runs short, switched on from the task manager's Speed page
         let hi = GetModuleHandleW(null());

@@ -2,13 +2,15 @@
 //! (split out of fly.rs; shares its items through `super::*`).
 
 use super::*;
+thread_local! { pub(super) static CACHE_DIRTY: Cell<bool> = const { Cell::new(false) }; }
 
 pub(super) fn icon_worker() -> &'static (Mutex<IconQueue>, Condvar) {
     ICON_WORK.get_or_init(|| {
         let pair = (Mutex::new(IconQueue { fifo: VecDeque::new(), queued: HashSet::new() }), Condvar::new());
         std::thread::spawn(|| unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            let (lock, cvar) = ICON_WORK.get().unwrap();
+            let (lock, cvar) = icon_worker();
+            let mut last = None;
             loop {
                 let item = {
                     let mut q = lock.lock().unwrap();
@@ -19,6 +21,14 @@ pub(super) fn icon_worker() -> &'static (Mutex<IconQueue>, Condvar) {
                     q.queued.remove(&it.0);
                     it
                 };
+                let eco = resources::level() >= resources::BALANCED;
+                if last != Some(eco) {
+                    resources::worker(eco);
+                    last = Some(eco);
+                }
+                if resources::level() >= resources::ECO && START_HW.load(Relaxed) == 0 {
+                    continue;
+                }
                 let ic = lnk_icon_at(&item.0, item.1);
                 ICON_DONE.lock().unwrap().push((item.0, ic as isize));
                 // Post for every finished icon: a single post that lands on a panel being closed (or is handled while
@@ -42,13 +52,16 @@ pub(super) fn enqueue_icon(path: Vec<u16>, px: i32) {
     }
 }
 
-/// Queues every app icon that is not cached yet (UI thread only: `ICONS` is thread-local). Opening Start warms the
-/// whole list in the background, so scrolling down finds the icons already there instead of iconless rows.
+pub(super) fn warm_limit() -> usize {
+    match resources::level() { 0 => 96, 1 => 32, _ => 0 }
+}
+
+/// Visible rows are always requested by the paint path.
 pub(super) fn enqueue_missing_icons() {
     let px = icon_px();
     let apps = APPS.lock().unwrap();
     ICONS.with_borrow_mut(|m| {
-        for a in apps.iter().filter(|a| !a.is_group) {
+        for a in apps.iter().filter(|a| !a.is_group).take(warm_limit()) {
             if !m.contains_key(&a.path) {
                 enqueue_icon(a.path.clone(), px);
             }
@@ -82,13 +95,6 @@ pub(super) unsafe fn drain_ready_icons() -> bool {
         std::mem::take(&mut *g)
     };
     ICONS.with_borrow_mut(|m| {
-        if m.len() + ready.len() > ICON_CACHE_CAP {
-            for (_, ic) in m.drain() {
-                if !ic.is_null() {
-                    DestroyIcon(ic);
-                }
-            }
-        }
         for (path, raw) in ready {
             let ic = raw as HICON;
             if !ic.is_null() {
@@ -102,4 +108,36 @@ pub(super) unsafe fn drain_ready_icons() -> bool {
         }
     });
     true
+}
+
+// Evict only between Start sessions. Destroying a live icon during painting or evicting
+// a visible row on every icon completion causes flicker and endless reloads.
+pub(crate) unsafe fn trim_idle() {
+    if START_HW.load(Relaxed) != 0 || !GHOST.get().0.is_null() { return; }
+    let drained = drain_ready_icons();
+    let level = resources::level();
+    thread_local! { static LAST: Cell<Option<u8>> = const { Cell::new(None) }; }
+    if !drained && LAST.replace(Some(level)) == Some(level) && !CACHE_DIRTY.replace(false) { return; }
+    let limit = resources::start_icons(level);
+    if level >= resources::ECO {
+        FILTER_CACHE.set(None);
+        if let Some((lock, _)) = LOOSE_WORK.get() {
+            let mut q = lock.lock().unwrap();
+            if q.is_some() { EXE_GEN.fetch_add(1, Relaxed); *q = None; }
+        }
+    }
+    ICONS.with_borrow_mut(|icons| {
+        let mut excess = icons.len().saturating_sub(limit);
+        // Drop unresolved placeholders too: a cancelled prefetch must be retried on demand.
+        if excess == 0 && !icons.values().any(|ic| ic.is_null()) { return; }
+        icons.retain(|_, ic| {
+            if ic.is_null() { excess = excess.saturating_sub(1); return false; }
+            if excess == 0 { return true; }
+            excess -= 1;
+            DestroyIcon(*ic);
+            false
+        });
+        ICON_RETRY.with_borrow_mut(|r| r.retain(|path| icons.contains_key(path)));
+        if icons.capacity() > limit * 2 { icons.shrink_to_fit(); }
+    });
 }

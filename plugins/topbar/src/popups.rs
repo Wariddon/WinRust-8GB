@@ -341,6 +341,7 @@ pub(super) unsafe fn tip_text(h: i32) -> String {
             Link::Offline => t!("Нет подключения к сети", "Not connected", ja: "未接続", pt: "Não conectado", zh: "未连接", es: "No conectado", de: "Nicht verbunden", fr: "Non connecté", tr: "Bağlı değil", tw: "未連線").into(),
         },
         CPU_METER => widgets::cpu_tip(),
+        RESOURCES => widgets::summary(),
         VOL_I => vol_tip(),
         BAT_I => match BAT.get() {
             (p, ac) if p >= 0 => format!("Battery {p}%{}", if ac { " · plugged in" } else { "" }),

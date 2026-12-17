@@ -38,6 +38,7 @@ fn shard(idx: &Index, entries: &[Ent], offset: usize, terms: &[String], keep: &i
     // Lowercasing an ASCII name can never produce a non-ASCII query term.
     let ascii_terms = terms.iter().all(|t| t.is_ascii());
     let required = terms.iter().fold(0, |bits, t| bits | bigram_mask(t));
+    let base = idx.base();
     let masks = &idx.bigrams[offset..offset + entries.len()];
     for (i, e) in entries.iter().enumerate() {
         if required != 0 && masks[i] & required != required {
@@ -46,7 +47,7 @@ fn shard(idx: &Index, entries: &[Ent], offset: usize, terms: &[String], keep: &i
         if e.len == 0 {
             continue;
         }
-        let name = idx.name(e);
+        let name = idx.name_with_base(base, e);
         let lower;
         let bytes = if name.is_ascii() {
             if !ascii_terms || !terms.iter().all(|t| contains_ci(name, t)) {

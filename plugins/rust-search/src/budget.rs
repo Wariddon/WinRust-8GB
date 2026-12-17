@@ -1,4 +1,5 @@
 use crate::load::Sampler;
+use winrust_common::resources;
 use std::{
     sync::atomic::{AtomicU8, Ordering::Relaxed},
     thread,
@@ -22,14 +23,21 @@ fn pressure(cpu: u32, ram: u32) -> u8 {
 
 pub fn start() {
     let mut s = Sampler::default();
-    LEVEL.store(pressure(0, s.sample().1), Relaxed);
+    let mut policy = resources::Policy::default();
+    let initial = s.sample().1;
+    policy.update(0, initial);
+    LEVEL.store(pressure(0, initial), Relaxed);
     let _ = thread::Builder::new()
         .name("rs-load".into())
         .spawn(move || {
             loop {
                 thread::sleep(Duration::from_secs(1));
                 let (cpu, ram) = s.sample();
-                LEVEL.store(pressure(cpu, ram), Relaxed);
+                policy.update(cpu, ram);
+                let floor = match resources::level() {
+                    resources::CRITICAL => 2, resources::ECO => 1, _ => 0,
+                };
+                LEVEL.store(pressure(cpu, ram).max(floor), Relaxed);
             }
         });
 }
@@ -55,7 +63,7 @@ fn limit(cap: usize, slots: usize, level: u8) -> usize {
 pub struct Priority(Option<i32>, std::marker::PhantomData<*mut ()>);
 
 pub fn background() -> Priority {
-    lower(LEVEL.load(Relaxed) > 0)
+    lower(resources::level() >= resources::BALANCED || LEVEL.load(Relaxed) > 0)
 }
 
 fn lower(active: bool) -> Priority {

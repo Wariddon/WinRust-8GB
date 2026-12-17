@@ -1,0 +1,11 @@
+Metric,Classic median,Terminal Eco median,Relative change
+Working set (MiB),48.7207,12.1172,-75.13%
+Private working set (MiB),14.05275,1.5508,-88.96%
+Private commit (MiB),18.17775,2.125,-88.31%
+CPU time per 12 s idle (ms),15.625,0.0,below resolution
+Idle CPU (% of machine),0.01626,0.0,below resolution
+Idle process cycles (millions),90.902413,0.0,below resolution
+CPU time for 60 redraws (ms),546.875,234.375,-57.14%
+CPU time per redraw (ms),9.114583333333332,3.90625,-57.14%
+Elapsed time for 60 redraws (ms),557.0999999999999,294.45,-47.15%
+Cycles per 60 redraws (millions),1500.8234815,663.472478,-55.79%

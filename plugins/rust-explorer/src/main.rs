@@ -39,6 +39,7 @@ mod desk_alpha; // unified 32-bit ARGB dirty-rect desktop compositor (live wallp
 mod desk_metrics; // icon / cell / label numbers for the desktop size presets (pure, tested without Windows)
 mod places;
 mod desktop;
+mod eco;
 mod listing;
 mod actions;
 mod menus;
@@ -1881,6 +1882,10 @@ fn bin_wanted() -> bool {
 }
 
 fn main() {
+    if env::args().nth(1).as_deref() == Some("--eco-preview") {
+        unsafe { eco::run(true); }
+        return;
+    }
     if env::args().nth(1).as_deref() == Some("--settings") {
         return winrust_common::settings::open_and_wait(&env::args().nth(2).unwrap_or_default());
     }
@@ -1906,6 +1911,13 @@ fn main() {
     }
     let new_window = env::args().skip(1).any(|arg| arg == "--new-window");
     if !bin && !new_window && env::args().nth(1).as_deref() != Some("--desktop") && single_marker().exists() && give_to_open_window() { return; }
+    if env::args().nth(1).as_deref() == Some("--desktop") && eco::enabled() {
+        winrust_common::settings::wait_for_explorer(std::time::Duration::from_secs(45));
+        unsafe {
+            ui::init_scale();
+            if eco::run(false) { return; }
+        }
+    }
     sh::init();
     unsafe {
         // DPI awareness is declared in the manifest. The screen DPI is just the startup default.

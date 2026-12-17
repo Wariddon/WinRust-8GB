@@ -118,7 +118,7 @@ static READ_TARGET: AtomicIsize = AtomicIsize::new(0);
 const ROWS: usize = 10;
 const WM_APP_ICON: u32 = WM_APP + 20;
 const WM_APP_APPS: u32 = WM_APP + 21;
-const ICON_CACHE_CAP: usize = 1024; // every Start entry is pre-warmed now: the cache must hold the whole list
+use winrust_common::resources;
 
 struct IconQueue {
     fifo: VecDeque<(Vec<u16>, i32)>,
@@ -549,6 +549,7 @@ const MHEAD_H: i32 = 58;
 pub fn close() {
     let h = FH.replace(null_mut());
     if FLY.replace(None) == Some(Kind::Start) {
+        CACHE_DIRTY.set(true);
         start_changed();
     }
     START_HW.store(0, Relaxed);
@@ -731,7 +732,7 @@ pub fn toggle(k: Kind) {
                 pinned_load(); // the search card (rs-launcher) can add to this list from another process
                 let empty = APPS.lock().unwrap().is_empty();
                 let stale = now_ms().saturating_sub(LAST_APPS_LOAD.load(Relaxed)) >= 60_000;
-                if empty || stale {
+                if empty || (stale && resources::level() < resources::CRITICAL) {
                     std::thread::spawn(load_apps); // refresh at most once a minute, never blocking Start open
                 }
             }
@@ -759,7 +760,7 @@ pub fn toggle(k: Kind) {
             }
             START_HW.store(hw as isize, Relaxed);
             drain_ready_icons(); // absorb any icons pre-warmed at startup before the first paint
-            enqueue_missing_icons(); // ...and warm whatever is left, so a scroll never shows a blank row
+            enqueue_missing_icons();
         }
         FIN.set((x, fy));
         FIN_TOP.set(at_top());

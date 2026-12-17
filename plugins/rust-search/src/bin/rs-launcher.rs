@@ -11,6 +11,8 @@
 mod common;
 #[path = "../load.rs"]
 mod load;
+#[path = "../app_policy.rs"]
+mod app_policy;
 #[path = "../monitor.rs"]
 mod monitor;
 #[path = "../regsweep.rs"]
@@ -111,6 +113,30 @@ const RADIUS: i32 = 14;
 const T_DEBOUNCE: usize = 1;
 const T_ANIM: usize = 2;
 const T_CARET: usize = 3;
+const T_STARTUP: usize = 5;
+const T_TRIM: usize = 6;
+use winrust_common::resources;
+thread_local! {
+    static START_QUEUE: std::cell::RefCell<std::collections::VecDeque<String>> = const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+}
+
+unsafe fn schedule_startups(h: HWND) {
+    let ms = resources::startup_ms(resources::band(resources::memory().0));
+    if !START_QUEUE.with_borrow(|q| q.is_empty()) && SetTimer(h, T_STARTUP, ms, None) == 0 {
+        while let Some(cmd) = START_QUEUE.with_borrow_mut(|q| q.pop_front()) { run_mod_cmd(&cmd); }
+    }
+}
+
+unsafe fn startup_tick(h: HWND) {
+    KillTimer(h, T_STARTUP);
+    if let Some(cmd) = START_QUEUE.with_borrow_mut(|q| q.pop_front()) {
+        // The mod may have been removed or disabled while waiting.
+        if st(|s| s.mods.iter().any(|m| matches!(m, winrust_common::mods::Mod::Startup { cmd: c, .. } if c == &cmd))) {
+            run_mod_cmd(&cmd);
+        }
+    }
+    schedule_startups(h);
+}
 
 const F_INPUT: usize = 0;
 const F_NAME: usize = 1;
@@ -236,6 +262,7 @@ unsafe fn start_anim(h: HWND) {
 }
 
 unsafe fn show(h: HWND, run: bool) {
+    KillTimer(h, T_TRIM);
     invalidate_query(h);
     load_mods(h);
     if run {
@@ -318,6 +345,7 @@ unsafe fn step(h: HWND) {
     InvalidateRect(h, null(), 0);
     if gone {
         ShowWindow(h, SW_HIDE);
+        SetTimer(h, T_TRIM, 15000, None);
         KillTimer(h, T_ANIM);
         KillTimer(h, T_CARET);
     } else if !moving {
@@ -870,6 +898,11 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
                     if st(|s| s.ta > 0.0 && !s.run && s.rename.is_none() && !s.text.is_empty()) { refresh(h); }
                 }
                 T_ANIM => step(h),
+                T_STARTUP => startup_tick(h),
+                T_TRIM => {
+                    KillTimer(h, T_TRIM);
+                    trim_hidden(h);
+                }
                 mods_rt::T_MODS => mods_rt::tick(),
                 T_CARET => {
                     st(|s| s.caret = !s.caret);
@@ -1076,10 +1109,18 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             let r = ime_request(h, wp, lp);
             if r != 0 { r } else { DefWindowProcW(h, m, wp, lp) }
         }
+        monitor::TRIM => {
+            trim_hidden(h);
+            0
+        }
         WM_ICONS => {
             let done = std::mem::take(&mut *ICONS_DONE.lock().unwrap());
             st(|s| {
                 for (p, i) in done {
+                    if !s.icons.contains_key(&p) {
+                        if i != 0 { DestroyIcon(i as _); }
+                        continue;
+                    }
                     if let Some(old) = s.icons.insert(p, i).filter(|o| *o != 0 && *o != i) {
                         DestroyIcon(old as _);
                     }
@@ -1877,15 +1918,35 @@ unsafe fn ime_request(h: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
     }
 }
 
-unsafe fn ensure_icons(h: HWND) {
+// All HICON ownership stays on the UI thread. A dismissed search can be reconstructed from disk.
+unsafe fn trim_hidden(h: HWND) {
+    if IsWindowVisible(h) != 0 { return; }
+    let level = resources::band(resources::memory().0);
     st(|s| {
-        if s.icons.len() > 300 {
-            for (_, i) in s.icons.drain() {
-                if i != 0 {
-                    DestroyIcon(i as _);
-                }
+        if s.ta > 0.0 || s.busy || s.menu.is_some() { return; }
+        s.results = Vec::new();
+        s.programs = Default::default();
+        s.run_src = Vec::new();
+        s.top = 0;
+        s.sel = 0;
+        if level >= resources::ECO || s.icons.len() > resources::launcher_icons(level) {
+            for (_, i) in std::mem::take(&mut s.icons) {
+                if i != 0 { DestroyIcon(i as _); }
             }
         }
+    });
+}
+
+unsafe fn ensure_icons(h: HWND) {
+    st(|s| {
+        if s.icons.len() <= resources::launcher_icons(resources::level()) { return; }
+        let visible = &s.results[s.top.min(s.results.len())..];
+        s.icons.retain(|path, i| {
+            if visible.iter().take(MAX_ROWS).any(|p| p == path) { return true; }
+            if *i != 0 { DestroyIcon(*i as _); }
+            false
+        });
+        s.icons.shrink_to_fit();
     });
     // a pending path is cached as 0 at once, so it is asked for only once even if its worker never returns
     let need: Vec<String> = st(|s| {
@@ -1900,6 +1961,7 @@ unsafe fn ensure_icons(h: HWND) {
     std::thread::spawn(move || unsafe {
         use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
         CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+        resources::worker(resources::level() >= resources::BALANCED);
         for p in need {
             let mut fi: SHFILEINFOW = zeroed();
             let path = wide(&icon_path(&p));
@@ -2198,9 +2260,16 @@ fn main() {
             MessageBoxW(null_mut(), wide(winrust_common::t!("Alt+Space занят (запускатель уже работает?)", "Alt+Space is taken (is the launcher already running?)", ja: "Alt+Space は使用中です（ランチャーが既に実行中では？）", pt: "Alt+Space está em uso (o iniciador já está em execução?)", zh: "Alt+Space 已被占用（启动器是否已在运行？）", es: "Alt+Espacio ya está en uso (¿el buscador ya está abierto?)", de: "Alt+Space ist belegt (läuft der Launcher bereits?)", fr: "Alt+Espace est déjà utilisé (le lanceur est-il déjà en cours d’exécution ?)", tr: "Alt+Space kullanımda (başlatıcı zaten açık olabilir mi?)", tw: "Alt+Space 已被佔用（啟動器是否已在執行中？）")).as_ptr(), wide("rs launcher").as_ptr(), MB_ICONERROR);
             return;
         }
-        monitor::start();
+        monitor::start(main as isize);
+        let _app_policy = app_policy::start();
         load_mods(main);
-        run_startups(&st(|s| s.mods.clone()));
+        // Only stagger enabled launcher startup entries, in order. No changes to Windows startup registrations.
+        START_QUEUE.with_borrow_mut(|q| st(|s| {
+            for m in &s.mods {
+                if let winrust_common::mods::Mod::Startup { cmd, .. } = m { q.push_back(cmd.clone()); }
+            }
+        }));
+        schedule_startups(main);
         // SearchHost is started by svchost as a packaged app, which ignores the IFEO block the installer sets: end it whenever it appears.
         // Only when the installer's block is present (an uninstalled / unblocked setup must get its search back).
         let blocked = winrust_common::reg::exists(r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\SearchHost.exe", Some("Debugger"));

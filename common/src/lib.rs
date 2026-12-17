@@ -14,6 +14,7 @@ use std::{
 pub mod audio;
 pub mod desktop;
 pub mod eco;
+pub mod resources;
 pub mod fg;
 pub mod files;
 pub mod journal;

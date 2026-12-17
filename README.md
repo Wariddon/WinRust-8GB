@@ -6,6 +6,34 @@
 
 > This repository provides source code for testing. The download links in the upstream README point to Lemxy's releases. To try the changes described here, [build from this repository](bench-8gb/README.md#build-and-test).
 
+## Terminal Eco and the 8 GB build
+
+The new desktop replaces the wallpaper and icon grid with a keyboard launcher. It remembers a project folder and offers a text preview on F3. To try it in a normal window, run these commands from the repository root on Windows with Rust installed.
+
+```powershell
+cargo build --release --locked -p rust-explorer -j 1
+.\target\release\rust-explorer.exe --eco-preview
+```
+
+The preview opens real files and applications. It leaves the installed shell in place. Read the [desktop guide](bench-8gb/desktop.md) for keyboard shortcuts and the classic desktop fallback before switching shells.
+
+The search service now maps snapshot names read-only. The optional Sleep and Focus rules require an explicit list of applications. Leave meeting, chat, backup and download applications off that list. The launcher also checks for sustained memory growth, which can have legitimate causes. See the [app policy and search guide](bench-8gb/policy.md).
+
+### Release benchmarks on an 8 GB PC
+
+| Metric | Before | After |
+| --- | ---: | ---: |
+| Desktop working set at idle | 48.72 MiB | 12.12 MiB |
+| Desktop private working set at idle | 14.05 MiB | 1.55 MiB |
+| Desktop CPU time for 60 forced redraws | 546.88 ms | 234.38 ms |
+| Search private commit increase during load | 250.17 MiB | 100.37 MiB |
+| Search working set after queries | 258.59 MiB | 228.37 MiB |
+| Median warm query time | 8.12 ms | 7.46 ms |
+
+The [desktop measurements](bench-8gb/desktop-results.csv) compare four alternating pairs of classic and Terminal Eco processes on isolated Windows desktops at 1920 × 1080. Each idle sample lasted 12 seconds. The taskbar and other applications were outside the measurement. Working sets include shared pages, so the difference overstates the memory freed across the PC.
+
+The [search and policy measurements](bench-8gb/policy-results.csv) used a separate experiment. Eight pairs of fresh processes read the same 7.48 million synthetic records. Ordered results matched. Timing varied by query, with the Thai query taking 1.4% longer. Sleep and Focus used test workers. The growth detector caught 60 of 80 simulated leaks and flagged 20 of 160 normal traces. These tests do not measure laptop temperature or battery life.
+
 ## What changed
 
 | Feature | Behavior |
@@ -22,6 +50,21 @@
 When WinRust handles Win+Space, a retry can only reach the original app while its window, focused control, thread and layout still match. A new request replaces the pending retry. Apps that ignore both directed requests may require the Windows language shortcut. WinRust no longer forces focus or synthesizes Win+Space on a timeout.
 
 An arrow with a bar underneath next to the language label indicates Caps Lock. An underline below the label indicates Shift. Both can appear at once. The bar reads these states when the foreground changes and during the existing language refresh cycle. It does not toggle either key.
+
+### Resource controls for 8 GB systems
+
+Click the built-in CPU or RAM indicator on a horizontal bar for the top six processes grouped by executable name and ranked by private working set. The menu also shows available memory, the local mode and a Task Manager shortcut. Protected processes may be missing. The snapshot is taken on click. The RAM indicator changes color during critical pressure.
+
+| Memory load | Mode | Start icons retained when closed | Launcher icon budget | Interval between enabled launcher startup entries |
+| --- | --- | ---: | ---: | ---: |
+| Below 75% | Normal | 512 | 256 | 1 s |
+| 75–84% | Balanced | 256 | 128 | 2 s |
+| 85–92% | Eco | 128 | 64 | 4 s |
+| 93% or higher | Critical | 64 | 24 | 7 s |
+
+The [policy](common/src/resources.rs) waits for five lower samples before relaxing memory limits. Ten consecutive CPU samples at or above 75% request cooling mode. Twenty at or below 55% release it. This signal measures sustained load. It cannot report temperature. The search service defers optional disk snapshots while cooling or critical and continues journal replay and foreground searches. Background workers use lower priority and Windows EcoQoS where supported.
+
+Start preloads at most 96 or 32 icons in the two lighter modes. Other modes load visible rows on demand. Closing Start allows eviction after the fade. The launcher drops hidden search results after 15 seconds and frees icons under pressure. Startup pacing only covers launcher startup entries and WinRust's own preparation. Existing Windows startup registrations and third-party apps stay under user control. Chrome Memory Saver and Windows power preferences are separate machine settings.
 
 ### Local diagnostic logs
 

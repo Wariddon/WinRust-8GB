@@ -76,10 +76,17 @@ pub(super) fn has_exe_suffix(path: &str) -> bool {
 }
 
 /// Background: collects the Start menu shortcuts and precomputes search keys.
+pub fn prepare_apps() {
+    if resources::level() < resources::CRITICAL && LAST_APPS_LOAD.load(Relaxed) == 0 {
+        load_apps();
+    }
+}
+
 pub fn load_apps() {
     if APPS_LOADING.swap(true, Acquire) {
         return;
     }
+    resources::worker(resources::level() >= resources::BALANCED);
     fn walk(dir: &std::path::Path, depth: u8, out: &mut Vec<AppEntry>) {
         for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
             let p = e.path();
@@ -133,16 +140,15 @@ pub fn load_apps() {
     v.iter().filter_map(|a| group_of(&a.path_str).map(str::to_string)).for_each(|g| *count.entry(g).or_default() += 1);
     v.extend(count.into_iter().filter(|c| c.1 > 1).map(|(g, _)| { let id = wide(&format!("{GROUP}{g}")); AppEntry::new(g, id, false) }));
     v.sort_unstable_by(|a, b| a.lower.cmp(&b.lower));
-    // Pre-warm every app icon so opening Start and scrolling down shows icons at once: warming only the first
-    // screenful left the rows below it iconless until the worker caught up (a screenshot taken right after
-    // scrolling caught blank rows).
+    // The visible rows request their own icons. Do not eagerly extract icons under pressure.
     let px = icon_px().max(16);
-    let warm: Vec<Vec<u16>> = v.iter().filter(|a| !a.is_group).map(|a| a.path.clone()).collect();
+    let warm: Vec<Vec<u16>> = v.iter().filter(|a| !a.is_group).take(warm_limit()).map(|a| a.path.clone()).collect();
     *APPS.lock().unwrap() = v;
     APPS_GEN.fetch_add(1, Release);
     LAST_APPS_LOAD.store(unsafe { now_ms() }, Relaxed);
     APPS_LOADING.store(false, Release);
     for path in warm {
+        if resources::level() >= resources::ECO { break; }
         enqueue_icon(path, px);
     }
     let hw = START_HW.load(Relaxed);

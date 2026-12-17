@@ -1,0 +1,19 @@
+feature,metric,before,after,relative_change_pct
+1,Worker CPU ms per four seconds,148.4375,39.0625,-73.68
+2,Foreground surrogate CPU ms per second,468.75,859.375,83.33
+2,Background CPU ms per second,515.625,117.1875,-77.27
+2,Foreground share of two workers (%),47.61905,88.00563,84.81
+4,Private commit increase (MiB),250.17188,100.36719,-59.88
+4,Peak working set during load (MiB),493.5918,343.79297,-30.35
+4,Working set after load (MiB),258.18164,108.38281,-58.02
+4,Working set after queries (MiB),258.58789,228.36523,-11.69
+4,Load time (ms),568.1685,467.263,-17.76
+4,"All warm queries, median (ms)",8.121,7.455,-8.2
+4,"All warm queries, p95 (ms)",19.927,18.8,-5.66
+4,winrust (ms),6.9925,5.9285,-15.22
+4,ไทย (ms),7.4455,7.5515,1.42
+4,ff15b (ms),12.7945,13.1215,2.56
+4,nonexistent (ms),4.9915,4.796,-3.92
+7,"Detected injected leaks, out of 80",0,60,n/a
+7,"False alarms, out of 160",0,20,n/a
+7,Non-spike check on sample minute (ms),0.0002,10.2662,n/a

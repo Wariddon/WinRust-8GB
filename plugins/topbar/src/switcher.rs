@@ -20,11 +20,7 @@ thread_local! {
 pub(super) unsafe fn alt_tab(back: bool) {
     let sw = SWWND.get();
     if IsWindowVisible(sw) == 0 {
-        let mut v: Vec<HWND> = Vec::new();
-        EnumWindows(Some(collect), &mut v as *mut _ as LPARAM); // z-order: the active window first, then the one before it
-        // ... but the topmost band (always-on-top overlays) comes before every normal window there: tier it back (#549)
-        let with_topmost: Vec<(HWND, bool)> = v.iter().map(|&w| (w, GetWindowLongW(w, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0)).collect();
-        v = alt_order::switcher_order(&with_topmost, Some(GetForegroundWindow()));
+        let mut v = switch_candidates();
         // per monitor: only the windows on the active window's monitor (when there is another one to switch to), shown on that monitor
         let mut mon = RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) };
         if i18n::style::alttab_per_monitor() && !v.is_empty() {
@@ -202,4 +198,35 @@ pub(super) unsafe extern "system" fn sw_proc(hwnd: HWND, msg: u32, wp: WPARAM, l
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
     }
     0
+}
+
+unsafe fn switch_candidates() -> Vec<HWND> {
+    let mut v: Vec<HWND> = Vec::new();
+    EnumWindows(Some(collect), &mut v as *mut _ as LPARAM); // z-order: the active window first, then the one before it
+    // ... but the topmost band (always-on-top overlays) comes before every normal window there: tier it back (#549)
+    let with_topmost: Vec<(HWND, bool)> = v.iter().map(|&w| (w, GetWindowLongW(w, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0)).collect();
+    v = alt_order::switcher_order(&with_topmost, Some(GetForegroundWindow()));
+    v
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "timing probe for an interactive session; does not activate windows"]
+fn measure_switch_candidates() {
+    unsafe {
+        let _ = switch_candidates();
+        let mut times = Vec::new();
+        let mut counts = Vec::new();
+        for _ in 0..100 {
+            let start = std::time::Instant::now();
+            let windows = switch_candidates();
+            times.push(start.elapsed().as_micros());
+            counts.push(windows.len());
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        times.sort_unstable();
+        counts.sort_unstable();
+        assert!(counts[49] > 0);
+        println!("switch candidates n={} p50={}us p95={}us", counts[49], times[49], times[94]);
+    }
 }
